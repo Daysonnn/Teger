@@ -3,47 +3,53 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <title>Teger</title>
+  <title>Teger — Роли и пати</title>
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
 
-  <!-- Фон -->
-  <div class="aurora-bg">
+  <!-- Фоновое свечение (аккуратный градиент без нагрузки на GPU) -->
+  <div class="aurora-bg" aria-hidden="true">
     <div class="aurora-blob blob-1"></div>
     <div class="aurora-blob blob-2"></div>
   </div>
 
   <!-- Pull-to-refresh индикатор -->
-  <div id="pull-indicator" class="pull-indicator">
+  <div id="pull-indicator" class="pull-indicator" role="status" aria-live="polite">
     <div class="pull-spinner"></div>
     <span>Обновление...</span>
   </div>
 
-  <!-- Основной контент -->
-  <div class="page-container">
+  <!-- Основной контейнер скролла -->
+  <main class="page-container" id="main-content">
 
-    <!-- ТАБ: Роли -->
-    <div id="tab-roles" class="tab-page active">
-      <div class="page-header">
+    <!-- ТАБ 1: Роли -->
+    <section id="tab-roles" class="tab-page active" aria-label="Роли">
+      <header class="page-header">
         <div class="page-header-left">
-          <img src="/assets/teger.png" class="header-logo" alt="Teger" onerror="this.style.display='none'">
+          <img src="/assets/teger.png" class="header-logo" alt="Teger Logo" onerror="this.style.display='none'">
           <div>
-            <div class="header-title">Роли</div>
-            <div class="header-sub" id="chat-info">Синхронизация...</div>
+            <h1 class="header-title">Роли</h1>
+            <p class="header-sub" id="chat-info">Загрузка чата...</p>
           </div>
         </div>
-        <div class="user-chip" id="user-chip">👤 <span id="user-display-name">...</span></div>
-      </div>
+        <div class="user-chip" id="user-chip" title="Текущий пользователь">
+          <span class="user-chip-icon" aria-hidden="true">👤</span>
+          <span id="user-display-name">...</span>
+        </div>
+      </header>
 
       <div class="search-wrap">
         <div class="search-inner">
-          <svg class="search-ico" viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="6" stroke="currentColor" stroke-width="1.8"/><path d="m15 15 3 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-          <input type="text" id="search-input" class="search-field" placeholder="Поиск роли..." oninput="filterRoles()">
+          <svg class="search-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+            <circle cx="9" cy="9" r="6" stroke="currentColor" stroke-width="1.8"/>
+            <path d="m15 15 3 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+          </svg>
+          <input type="search" id="search-input" class="search-field" placeholder="Найти роль..." aria-label="Поиск по названию роли" oninput="filterRoles()">
         </div>
       </div>
 
@@ -52,160 +58,155 @@
         <div class="skeleton-card"></div>
         <div class="skeleton-card"></div>
       </div>
-    </div>
+    </section>
 
-    <!-- ТАБ: Создать -->
-    <div id="tab-create" class="tab-page">
-      <div class="page-header">
+    <!-- ТАБ 2: Создать роль -->
+    <section id="tab-create" class="tab-page" aria-label="Создать роль">
+      <header class="page-header">
         <div class="page-header-left">
-          <div class="header-title">Создать роль</div>
+          <h1 class="header-title">Создать роль</h1>
         </div>
-      </div>
+      </header>
 
       <div class="card">
-        <div class="card-label">Иконка роли</div>
-        <div class="emoji-row" id="emoji-picker">
-          <button class="emoji-btn active" onclick="selectEmoji(this,'🛡️')">🛡️</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'💻')">💻</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'🎨')">🎨</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'🎮')">🎮</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'⚡')">⚡</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'🚀')">🚀</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'👑')">👑</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'🔥')">🔥</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'🎯')">🎯</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'🎵')">🎵</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'🧠')">🧠</button>
-          <button class="emoji-btn" onclick="selectEmoji(this,'💎')">💎</button>
+        <label class="card-label" id="emoji-label">Выберите иконку</label>
+        <div class="emoji-row" id="emoji-picker" role="radiogroup" aria-labelledby="emoji-label">
+          <button type="button" class="emoji-btn active" onclick="selectEmoji(this,'🛡️')" aria-label="Щит">🛡️</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'💻')" aria-label="Ноутбук">💻</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'🎨')" aria-label="Палитра">🎨</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'🎮')" aria-label="Геймпад">🎮</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'⚡')" aria-label="Молния">⚡</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'🚀')" aria-label="Ракета">🚀</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'👑')" aria-label="Корона">👑</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'🔥')" aria-label="Огонь">🔥</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'🎯')" aria-label="Мишень">🎯</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'🎵')" aria-label="Ноты">🎵</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'🧠')" aria-label="Мозг">🧠</button>
+          <button type="button" class="emoji-btn" onclick="selectEmoji(this,'💎')" aria-label="Кристалл">💎</button>
         </div>
 
         <div class="field-wrap">
-          <label class="field-label">Название роли</label>
-          <input type="text" id="new-role-input" class="field-input" placeholder="dev, streamer, admin...">
+          <label class="field-label" for="new-role-input">Название роли</label>
+          <input type="text" id="new-role-input" class="field-input" placeholder="dev, gamers, design..." autocomplete="off">
         </div>
 
-        <button class="btn-primary full-width" onclick="createNewRole()">✨ Создать роль</button>
+        <button type="button" class="btn-primary full-width" onclick="createNewRole()">Создать роль</button>
       </div>
-    </div>
+    </section>
 
-    <!-- ТАБ: Состав -->
-    <div id="tab-stats" class="tab-page">
-      <div class="page-header">
-        <div class="header-title">Состав</div>
-      </div>
+    <!-- ТАБ 3: Состав -->
+    <section id="tab-stats" class="tab-page" aria-label="Состав">
+      <header class="page-header">
+        <h1 class="header-title">Состав</h1>
+      </header>
 
       <div class="stats-row">
         <div class="stat-card">
-          <div class="stat-ico">🛡️</div>
+          <div class="stat-ico" aria-hidden="true">🛡️</div>
           <div class="stat-num" id="stat-roles-count">—</div>
           <div class="stat-label">Ролей</div>
         </div>
         <div class="stat-card">
-          <div class="stat-ico">👥</div>
+          <div class="stat-ico" aria-hidden="true">👥</div>
           <div class="stat-num" id="stat-members-count">—</div>
           <div class="stat-label">Участников</div>
         </div>
       </div>
 
-      <!-- Форма быстрого добавления участников -->
+      <!-- Быстрое добавление участников -->
       <div class="card" id="card-add-member">
         <div class="card-title-row">
-          <span class="card-title">➕ Добавить участника</span>
-          <span class="card-mono">quick.add</span>
+          <span class="card-title">Добавить участника</span>
         </div>
         <div class="field-wrap">
           <label class="field-label" for="add-member-input">Юзернейм</label>
-          <input type="text" id="add-member-input" class="field-input" placeholder="@username (можно несколько через пробел)">
+          <input type="text" id="add-member-input" class="field-input" placeholder="@username (можно несколько через пробел)" autocomplete="off">
         </div>
         <div class="field-wrap">
           <label class="field-label" for="add-member-role-select">Роль</label>
-          <select id="add-member-role-select" class="field-input" style="cursor: pointer;">
+          <select id="add-member-role-select" class="field-input field-select">
             <option value="">Без роли (только в базу чата)</option>
           </select>
         </div>
-        <button class="btn-primary full-width" onclick="handleAddMemberManual()" style="margin-top: 4px;">
-          ➕ Добавить участника
-        </button>
+        <button type="button" class="btn-primary full-width" onclick="handleAddMemberManual()">Добавить в базу</button>
       </div>
 
+      <!-- Список участников группы -->
       <div class="card">
         <div class="card-title-row">
           <span class="card-title">Участники чата</span>
-          <button class="link-btn" onclick="syncAdminsFromWebApp()" title="Синхронизировать администраторов чата">
-            🔄 Синхронизировать
+          <button type="button" class="link-btn" onclick="syncAdminsFromWebApp()" title="Синхронизировать администраторов чата">
+            Синхронизировать
           </button>
         </div>
         <div id="roster-list" class="list-feed">
-          <div class="loader-state">Загрузка...</div>
+          <div class="loader-state">Загрузка участников...</div>
         </div>
       </div>
-    </div>
+    </section>
 
-    <!-- ТАБ: Достижения -->
-    <div id="tab-achievements" class="tab-page">
-      <div class="page-header">
-        <div class="header-title">Достижения</div>
-      </div>
+    <!-- ТАБ 4: Достижения -->
+    <section id="tab-achievements" class="tab-page" aria-label="Достижения">
+      <header class="page-header">
+        <h1 class="header-title">Достижения</h1>
+      </header>
       <div id="achievements-list" class="achievements-feed">
-        <div class="loader-state">Загрузка...</div>
+        <div class="loader-state">Загрузка достижений...</div>
       </div>
-    </div>
+    </section>
 
-    <!-- ТАБ: История -->
-    <div id="tab-logs" class="tab-page">
-      <div class="page-header">
-        <div class="header-title">История</div>
-      </div>
+    <!-- ТАБ 5: История -->
+    <section id="tab-logs" class="tab-page" aria-label="История">
+      <header class="page-header">
+        <h1 class="header-title">История</h1>
+      </header>
       <div class="card">
         <div class="card-title-row">
-          <span class="card-title">Лог изменений</span>
-          <span class="card-mono">audit.log</span>
+          <span class="card-title">История действий</span>
         </div>
         <div id="logs-list" class="list-feed">
-          <div class="loader-state">Загрузка...</div>
+          <div class="loader-state">Загрузка истории...</div>
         </div>
       </div>
-    </div>
+    </section>
 
-    <!-- ТАБ: Админка -->
-    <div id="tab-admin" class="tab-page">
-      <div class="page-header">
-        <div class="header-title">⚡ Панель владельца</div>
-      </div>
+    <!-- ТАБ 6: Админка -->
+    <section id="tab-admin" class="tab-page" aria-label="Панель администратора">
+      <header class="page-header">
+        <h1 class="header-title">Панель администратора</h1>
+      </header>
 
       <div class="card">
         <div class="card-title-row">
-          <span class="card-title">Рассылка</span>
-          <span class="card-mono">broadcast.sh</span>
+          <span class="card-title">Рассылка сообщений</span>
         </div>
 
-        <div class="toggle-row">
-          <button class="toggle-btn active" id="toggle-single" onclick="setSendMode('single')">🎯 Один чат</button>
-          <button class="toggle-btn" id="toggle-global" onclick="setSendMode('global')">📢 Все чаты</button>
+        <div class="toggle-row" role="tablist">
+          <button type="button" class="toggle-btn active" id="toggle-single" onclick="setSendMode('single')">Один чат</button>
+          <button type="button" class="toggle-btn" id="toggle-global" onclick="setSendMode('global')">Все чаты</button>
         </div>
 
         <div id="chat-id-group" class="field-wrap">
-          <label class="field-label">Chat ID</label>
+          <label class="field-label" for="admin-chat-id">Chat ID</label>
           <input type="text" id="admin-chat-id" class="field-input" placeholder="-1001234567890">
         </div>
 
         <div class="field-wrap">
           <div class="field-label-row">
-            <label class="field-label">Текст (HTML)</label>
-            <button class="link-btn" onclick="restoreLastMessage()">🔄 Вставить</button>
+            <label class="field-label" for="admin-msg-text">Текст (HTML)</label>
+            <button type="button" class="link-btn" onclick="restoreLastMessage()">Восстановить черновик</button>
           </div>
-          <textarea id="admin-msg-text" class="field-textarea" placeholder="Введите текст рассылки... Поддерживается HTML-разметка." oninput="saveDraftMessage()"></textarea>
+          <textarea id="admin-msg-text" class="field-textarea" placeholder="Введите текст рассылки... Поддерживаются HTML-теги: <b>, <i>, <code>, <blockquote>." oninput="saveDraftMessage()"></textarea>
         </div>
 
-        <button class="btn-primary btn-red full-width" id="admin-send-btn" onclick="sendAdminMessage()">
-          🚀 Запустить рассылку
+        <button type="button" class="btn-primary btn-danger-action full-width" id="admin-send-btn" onclick="sendAdminMessage()">
+          Отправить сообщение
         </button>
       </div>
 
       <div class="card">
         <div class="card-title-row">
-          <span class="card-title">Статистика бота</span>
-          <span class="card-mono">system.json</span>
+          <span class="card-title">Статистика системы</span>
         </div>
         <div class="stats-row" style="margin-bottom:0">
           <div class="stat-card compact">
@@ -218,85 +219,85 @@
           </div>
           <div class="stat-card compact">
             <div class="stat-num" id="admin-stat-users">—</div>
-            <div class="stat-label">Юзеров</div>
+            <div class="stat-label">Участников</div>
           </div>
           <div class="stat-card compact">
             <div class="stat-num" id="admin-stat-logs">—</div>
-            <div class="stat-label">Логов</div>
+            <div class="stat-label">Событий</div>
           </div>
         </div>
       </div>
-    </div>
+    </section>
 
-  </div><!-- /page-container -->
+  </main>
 
-  <!-- Нижняя навигация -->
-  <nav class="bottom-nav">
-    <button class="nav-btn active" onclick="switchTab('roles',this)" data-tab="roles">
-      <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><path d="M12 2L3 7v5c0 5.25 3.75 10.15 9 11.35C17.25 22.15 21 17.25 21 12V7L12 2z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+  <!-- Нижняя панель навигации -->
+  <nav class="bottom-nav" aria-label="Основная навигация">
+    <button type="button" class="nav-btn active" onclick="switchTab('roles',this)" data-tab="roles" aria-label="Роли">
+      <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2L3 7v5c0 5.25 3.75 10.15 9 11.35C17.25 22.15 21 17.25 21 12V7L12 2z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
       <span>Роли</span>
     </button>
-    <button class="nav-btn" onclick="switchTab('create',this)" data-tab="create">
-      <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    <button type="button" class="nav-btn" onclick="switchTab('create',this)" data-tab="create" aria-label="Создать роль">
+      <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
       <span>Создать</span>
     </button>
-    <button class="nav-btn" onclick="switchTab('stats',this)" data-tab="stats">
-      <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><path d="M17 21V13M12 21V9M7 21v-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+    <button type="button" class="nav-btn" onclick="switchTab('stats',this)" data-tab="stats" aria-label="Состав">
+      <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M17 21V13M12 21V9M7 21v-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
       <span>Состав</span>
     </button>
-    <button class="nav-btn" onclick="switchTab('achievements',this)" data-tab="achievements">
-      <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><circle cx="12" cy="8" r="5" stroke="currentColor" stroke-width="1.8"/><path d="M8 13.5l-2 7 6-3 6 3-2-7" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+    <button type="button" class="nav-btn" onclick="switchTab('achievements',this)" data-tab="achievements" aria-label="Достижения">
+      <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="8" r="5" stroke="currentColor" stroke-width="1.8"/><path d="M8 13.5l-2 7 6-3 6 3-2-7" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
       <span>Ачивки</span>
     </button>
-    <button class="nav-btn" onclick="switchTab('logs',this)" data-tab="logs">
-      <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <button type="button" class="nav-btn" onclick="switchTab('logs',this)" data-tab="logs" aria-label="История действий">
+      <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
       <span>История</span>
     </button>
-    <button class="nav-btn admin-nav-btn" id="admin-tab-btn" onclick="switchTab('admin',this)" data-tab="admin" style="display:none">
-      <svg class="nav-icon" viewBox="0 0 24 24" fill="none"><polygon points="13,2 3,14 12,14 11,22 21,10 12,10" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+    <button type="button" class="nav-btn admin-nav-btn" id="admin-tab-btn" onclick="switchTab('admin',this)" data-tab="admin" aria-label="Админка" style="display:none">
+      <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><polygon points="13,2 3,14 12,14 11,22 21,10 12,10" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
       <span>Админ</span>
     </button>
   </nav>
 
-  <!-- Модалка участников -->
-  <div id="modal-backdrop" class="modal-overlay" onclick="closeMemberModal(event)">
+  <!-- Модалка управления участниками роли -->
+  <div id="modal-backdrop" class="modal-overlay" onclick="closeMemberModal(event)" role="dialog" aria-modal="true" aria-labelledby="modal-title">
     <div class="modal-sheet" onclick="event.stopPropagation()">
-      <div class="modal-drag-handle"></div>
+      <div class="modal-drag-handle" aria-hidden="true"></div>
       <div class="modal-header">
-        <div id="modal-title" class="modal-title">Участники</div>
-        <button class="modal-close-btn" onclick="closeMemberModal()">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M18 6L6 18M6 6l12 12"/></svg>
+        <h2 id="modal-title" class="modal-title">Участники роли</h2>
+        <button type="button" class="modal-close-btn" onclick="closeMemberModal()" aria-label="Закрыть окно">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg>
         </button>
       </div>
 
       <div class="modal-actions-row">
-        <input type="text" id="manual-user-input" class="field-input" placeholder="Добавить @username вручную">
-        <button class="btn-primary compact-btn" onclick="addManualUser()">+</button>
+        <input type="text" id="manual-user-input" class="field-input" placeholder="Добавить @username вручную" autocomplete="off" aria-label="Юзернейм участника">
+        <button type="button" class="btn-primary compact-btn" onclick="addManualUser()" aria-label="Добавить пользователя">+</button>
       </div>
 
       <!-- Алиасы роли (только для админов) -->
-      <div id="modal-aliases-container" style="display: none; padding: 0 16px 16px 16px;">
-        <div class="header-title" style="font-size: 14px; margin-bottom: 8px;">Алиасы (альтернативные названия):</div>
-        <div id="modal-aliases-list" style="display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px;"></div>
-        <div class="modal-actions-row" style="padding: 0;">
-          <input type="text" id="manual-alias-input" class="field-input" placeholder="Новый алиас (напр. 'майн')">
-          <button class="btn-primary compact-btn" onclick="addAlias()">+</button>
+      <div id="modal-aliases-container" style="display: none; padding: 4px 0 12px 0;">
+        <div class="card-label" style="margin-bottom: 6px;">Алиасы роли (синонимы)</div>
+        <div id="modal-aliases-list" style="display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px;"></div>
+        <div class="modal-actions-row">
+          <input type="text" id="manual-alias-input" class="field-input" placeholder="Новый алиас (например, 'пати')" autocomplete="off" aria-label="Новый алиас">
+          <button type="button" class="btn-primary compact-btn" onclick="addAlias()" aria-label="Добавить алиас">+</button>
         </div>
       </div>
 
-      <div class="search-wrap" style="padding:0;margin-bottom:12px">
+      <div class="search-wrap" style="padding:0;margin-bottom:8px">
         <div class="search-inner">
-          <svg class="search-ico" viewBox="0 0 20 20" fill="none"><circle cx="9" cy="9" r="6" stroke="currentColor" stroke-width="1.8"/><path d="m15 15 3 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
-          <input type="text" id="modal-search" class="search-field" placeholder="Поиск в участниках..." oninput="filterModalMembers()">
+          <svg class="search-ico" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="9" cy="9" r="6" stroke="currentColor" stroke-width="1.8"/><path d="m15 15 3 3" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+          <input type="search" id="modal-search" class="search-field" placeholder="Поиск среди участников..." aria-label="Поиск среди участников" oninput="filterModalMembers()">
         </div>
       </div>
 
-      <div id="modal-members-list" class="modal-list"></div>
+      <div id="modal-members-list" class="modal-list" role="list"></div>
     </div>
   </div>
 
-  <!-- Toast -->
-  <div id="toast" class="toast"></div>
+  <!-- Всплывающее уведомление (Toast) -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="app.js"></script>
 </body>

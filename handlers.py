@@ -58,32 +58,30 @@ def build_checkin_message(chat_id: int, count: int, is_welcome: bool = False, bo
         header = (
             "👋 <b>Teger успешно активирован в группе!</b>\n\n"
             "📢 <b>Перекличка чата!</b>\n"
-            "Чтобы вы не пропускали важные сборы, призывы ролей и вызовы <code>/all</code>, "
-            "нажмите кнопку <b>«✅ Я в чате»</b> ниже (это займет 1 секунду)."
+            "Отметьтесь, чтобы бот мог тегать вас в общих сборах, пати и вызовах ролей."
         )
     else:
         header = (
             "📢 <b>Перекличка чата!</b>\n\n"
-            "Чтобы вы не пропускали важные сборы, призывы ролей и вызовы <code>/all</code>, "
-            "нажмите кнопку <b>«✅ Я в чате»</b> ниже (это займет 1 секунду)."
+            "Отметьтесь, чтобы бот мог тегать вас в общих сборах, пати и вызовах ролей."
         )
 
     text = (
         f"{header}\n\n"
-        f"👥 <b>Зарегистрировано:</b> <b>{count} чел.</b>\n\n"
-        "💡 <i>Администратор: закрепите это сообщение с галочкой «Уведомить всех участников», чтобы зарегистрировать весь чат!</i>"
+        f"<blockquote>👥 <b>Зарегистрировано:</b> <b>{count} чел.</b></blockquote>\n\n"
+        "💡 <i>Нажмите «✅ Я в чате» ниже, чтобы записаться. Администратор может закрепить сообщение с уведомлением участников.</i>"
     )
 
     webapp_url = os.getenv("WEBAPP_URL", "").strip()
     username = bot_username or get_bot_username()
     kb_buttons = [
-        [InlineKeyboardButton(text="✅ Я в чате (Записаться)", callback_data=f"cb:checkin:{chat_id}")]
+        [InlineKeyboardButton(text="✅ Я в чате", callback_data=f"cb:checkin:{chat_id}")]
     ]
     if webapp_url:
         # В группах Telegram WebApp открывается через ссылку t.me/<bot>?startapp=<chat_id>
         # Кнопка web_app=WebAppInfo(...) в группах запрещена Telegram Bot API (BUTTON_TYPE_INVALID)
         app_link = f"https://t.me/{username}?startapp={chat_id}"
-        kb_buttons.append([InlineKeyboardButton(text="📱 Выбрать роли (Mini App)", url=app_link)])
+        kb_buttons.append([InlineKeyboardButton(text="📱 Открыть Mini App", url=app_link)])
 
     kb_buttons.append([
         InlineKeyboardButton(text="📋 Список ролей", callback_data=f"cb:list:{chat_id}"),
@@ -387,10 +385,10 @@ def get_main_menu_keyboard(chat_id: int, is_private: bool = False, owner_id: int
     if webapp_url:
         if is_private:
             url = f"{webapp_url}?chat_id={chat_id}"
-            btn = InlineKeyboardButton(text="📱 Открыть ролевую панель", web_app=WebAppInfo(url=url))
+            btn = InlineKeyboardButton(text="📱 Открыть Mini App", web_app=WebAppInfo(url=url))
         else:
             tg_app_link = f"https://t.me/{username}?startapp={chat_id}"
-            btn = InlineKeyboardButton(text="📱 Открыть ролевую панель", url=tg_app_link)
+            btn = InlineKeyboardButton(text="📱 Открыть Mini App", url=tg_app_link)
         buttons.append([btn])
     
     owner_suffix = f":{owner_id}" if owner_id is not None else ""
@@ -426,10 +424,10 @@ def get_back_keyboard(chat_id: int, is_private: bool = False, owner_id: int | No
     if webapp_url:
         if is_private:
             url = f"{webapp_url}?chat_id={chat_id}"
-            btn = InlineKeyboardButton(text="📱 Открыть ролевую панель", web_app=WebAppInfo(url=url))
+            btn = InlineKeyboardButton(text="📱 Открыть Mini App", web_app=WebAppInfo(url=url))
         else:
             tg_app_link = f"https://t.me/{username}?startapp={chat_id}"
-            btn = InlineKeyboardButton(text="📱 Открыть ролевую панель", url=tg_app_link)
+            btn = InlineKeyboardButton(text="📱 Открыть Mini App", url=tg_app_link)
         buttons.append([btn])
 
     owner_suffix = f":{owner_id}" if owner_id is not None else ""
@@ -474,17 +472,33 @@ async def build_menu_text(chat_id: int, target_user: User | None = None) -> str:
         user_str = f" (для {format_user_mention(target_user.id, uname)})"
 
     return (
-        f"<b>Управление Ролями</b>{user_str}\n"
-        "────────────────────────\n"
+        f"🛡️ <b>Управление ролями</b>{user_str}\n\n"
         "<blockquote>📊 <b>Статистика группы:</b>\n"
         f"• Активных ролей: <b>{len(roles)}</b>\n"
-        f"• Участников: <b>{unique_members}</b></blockquote>\n\n"
-        "<i>Используйте панель управления ниже или откройте Mini App:</i>"
+        f"• Участников в базе: <b>{unique_members}</b></blockquote>\n\n"
+        "<i>Используйте кнопки ниже или откройте Mini App:</i>"
     )
 
 async def build_roles_list_html(chat_id: int) -> str:
     """Генерирует HTML список ролей и участников за 1 запрос к БД."""
     roles_with_members = await db.get_roles_with_members(chat_id)
+    if not roles_with_members:
+        return (
+            "📋 <b>Список ролей группы:</b>\n\n"
+            "<i>В этой группе пока нет ролей.</i>\n\n"
+            "Администратор может создать роль: <code>/create &lt;название&gt;</code>"
+        )
+    lines = ["📋 <b>Список ролей группы:</b>\n"]
+    for r in roles_with_members:
+        emoji = r.get("emoji", "🛡️")
+        name = r["name"]
+        members = r.get("members", [])
+        if members:
+            m_names = ", ".join(format_user_mention(uid, uname) for uid, uname in members)
+            lines.append(f"{emoji} <b>{html.escape(name)}</b> ({len(members)}):\n<blockquote>{m_names}</blockquote>")
+        else:
+            lines.append(f"{emoji} <b>{html.escape(name)}</b> <i>(нет участников)</i>")
+    return "\n".join(lines)
     if not roles_with_members:
         return (
             "📋 <b>Список ролей группы:</b>\n\n"
@@ -658,19 +672,25 @@ async def cb_help_unified(query: CallbackQuery):
     bot_user = html.escape(get_bot_username())
     
     help_text = (
-        "❓ <b>Справка и Команды Бота:</b>\n\n"
-        "👑 <b>Администраторам:</b>\n"
-        "• <code>/create &lt;роль&gt;</code> — Создать новую роль\n"
-        "• <code>/delete &lt;роль&gt;</code> — Удалить роль\n"
-        "• <code>/add &lt;роль&gt; @user</code> — Добавить участника\n"
-        "• <code>/notify &lt;роль&gt; &lt;текст&gt;</code> — Срочное уведомление роли\n\n"
-        "👥 <b>Вызов участников:</b>\n"
-        "• <code>/all</code> — Позвать ВСЕХ участников чата\n"
-        "• <code>/checkin</code> — Перекличка чата (отметиться в базе)\n"
-        "• <code>/&lt;роль&gt;</code> — Позвать роль (например, <code>/dev</code>)\n"
-        "• <code>/join &lt;роль&gt;</code> / <code>/leave &lt;роль&gt;</code> — Вступить/выйти\n"
-        "• <code>/party [места] [цель]</code> — Собрать группу\n\n"
-        f"⚡ <b>Inline-режим:</b>\n<code>@{bot_user} dev</code>"
+        "❓ <b>Справка по командам</b>\n\n"
+        "👑 <b>Для администраторов:</b>\n"
+        "<blockquote>"
+        "• <code>/create &lt;роль&gt;</code> — создать новую роль\n"
+        "• <code>/delete &lt;роль&gt;</code> — удалить роль\n"
+        "• <code>/add &lt;роль&gt; @user</code> — добавить участника\n"
+        "• <code>/notify &lt;роль&gt; &lt;текст&gt;</code> — срочный призыв роли\n"
+        "• <code>/sync</code> — обновить список админов чата"
+        "</blockquote>\n\n"
+        "👥 <b>Для участников:</b>\n"
+        "<blockquote>"
+        "• <code>/all</code> — позвать всех участников чата\n"
+        "• <code>/checkin</code> — перекличка (записаться в базу)\n"
+        "• <code>/&lt;роль&gt;</code> — позвать участников роли\n"
+        "• <code>/join &lt;роль&gt;</code> / <code>/leave &lt;роль&gt;</code> — вступить или выйти\n"
+        "• <code>/party [места] [цель]</code> — собрать группу / пати\n"
+        "• <code>/list</code> — список всех ролей"
+        "</blockquote>\n\n"
+        f"⚡ <b>Быстрый вызов (Inline):</b> <code>@{bot_user} dev</code>"
     )
     keyboard = get_back_keyboard(chat_id, is_private=is_priv, owner_id=owner_id)
     if query.message:
@@ -1247,19 +1267,23 @@ def format_party_message(party: dict) -> tuple[str, InlineKeyboardMarkup | None]
     joined_count = len(members)
 
     if status == "cancelled":
-        text = f"<b>Сбор группы отменен</b>\n\n<b>Цель:</b> {title}\n<b>Организатор:</b> {creator_name}"
+        text = (
+            f"🚫 <b>Сбор группы отменён</b>\n\n"
+            f"<blockquote>🎯 <b>Цель:</b> {title}\n"
+            f"👑 <b>Организатор:</b> {creator_name}</blockquote>"
+        )
         return text, None
 
     if status == "completed":
         mentions_all = " ".join([format_user_mention(m["user_id"], m["username"]) for m in members])
+        roster_lines = "\n".join([f"{i+1}. {format_user_mention(m['user_id'], m['username'])}" for i, m in enumerate(members)])
         text = (
-            f"<b>Группа «{title}» собрана ({joined_count}/{max_slots})</b>\n"
-            f"────────────────────────\n"
-            f"<b>Цель:</b> {title}\n"
-            f"<b>Организатор:</b> {creator_name}\n\n"
-            f"<b>Состав:</b>\n" +
-            "\n".join([f"{i+1}. {format_user_mention(m['user_id'], m['username'])}" for i, m in enumerate(members)]) +
-            f"\n\n<b>Призыв участников:</b> {mentions_all}"
+            f"🎉 <b>Группа «{title}» собрана!</b> ({joined_count}/{max_slots})\n\n"
+            f"<blockquote>🎯 <b>Цель:</b> {title}\n"
+            f"👑 <b>Организатор:</b> {creator_name}</blockquote>\n\n"
+            f"📋 <b>Состав:</b>\n"
+            f"<blockquote>{roster_lines}</blockquote>\n\n"
+            f"🔔 <b>Сбор:</b> {mentions_all}"
         )
         return text, None
 
@@ -1269,26 +1293,27 @@ def format_party_message(party: dict) -> tuple[str, InlineKeyboardMarkup | None]
             m = members[i]
             user_label = format_user_mention(m["user_id"], m["username"])
             is_creator = (m["user_id"] == party["creator_id"])
-            slots_list.append(f"{i+1}. {user_label} {'<i>(Организатор)</i>' if is_creator else ''}")
+            role_tag = " <i>(орг)</i>" if is_creator else ""
+            slots_list.append(f"{i+1}. {user_label}{role_tag}")
         else:
-            slots_list.append(f"{i+1}. <i>Свободный слот</i>")
+            slots_list.append(f"{i+1}. <i>свободный слот</i>")
 
     slots_str = "\n".join(slots_list)
     text = (
-        f"<b>Сбор группы: {title}</b> ({joined_count}/{max_slots})\n"
-        f"────────────────────────\n"
-        f"<b>Организатор:</b> {creator_name}\n\n"
-        f"<b>Состав:</b>\n{slots_str}"
+        f"🎮 <b>Сбор группы: {title}</b> ({joined_count}/{max_slots})\n\n"
+        f"<blockquote>👑 <b>Организатор:</b> {creator_name}</blockquote>\n\n"
+        f"📋 <b>Состав:</b>\n"
+        f"<blockquote>{slots_str}</blockquote>"
     )
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
         [
-            InlineKeyboardButton(text="Вступить", callback_data=f"pty:join:{party['id']}"),
-            InlineKeyboardButton(text="Выйти", callback_data=f"pty:leave:{party['id']}")
+            InlineKeyboardButton(text="➕ Вступить", callback_data=f"pty:join:{party['id']}"),
+            InlineKeyboardButton(text="🚪 Выйти", callback_data=f"pty:leave:{party['id']}")
         ],
         [
             InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"pty:settings:{party['id']}"),
-            InlineKeyboardButton(text="Отменить сбор", callback_data=f"pty:cancel:{party['id']}")
+            InlineKeyboardButton(text="❌ Отменить", callback_data=f"pty:cancel:{party['id']}")
         ]
     ])
     return text, kb
