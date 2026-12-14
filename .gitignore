@@ -14,3 +14,8 @@ cloudflared.exe
 *.session-journal
 .agents/
 .pytest_cache/
+*.db-wal
+*.db-shm
+*.db-journal
+*.db.bak
+*.sqlite*

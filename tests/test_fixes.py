@@ -503,7 +503,8 @@ async def test_check_chat_admin_permission_fail_closed(monkeypatch):
     monkeypatch.setenv("TOKEN", "test:token")
     mock_bot = AsyncMock()
     mock_bot.token = "test:token"
-    app["bot"] = mock_bot
+    from teger_core.access import BOT
+    app[BOT] = mock_bot
     assert await check_chat_admin_permission(req, 12345, 111) is False
 
     # 3. Ошибка get_chat_member

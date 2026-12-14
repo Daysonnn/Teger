@@ -114,7 +114,7 @@
       </div>
 
       <!-- Быстрое добавление участников -->
-      <div class="card" id="card-add-member">
+      <div class="card" id="card-add-member" data-group-admin style="display:none">
         <div class="card-title-row">
           <span class="card-title">Добавить участника</span>
         </div>
@@ -135,7 +135,7 @@
       <div class="card">
         <div class="card-title-row">
           <span class="card-title">Участники чата</span>
-          <button type="button" class="link-btn" onclick="syncAdminsFromWebApp()" title="Синхронизировать администраторов чата">
+          <button type="button" class="link-btn" data-group-admin style="display:none" onclick="syncAdminsFromWebApp()" title="Синхронизировать администраторов чата">
             Синхронизировать
           </button>
         </div>
@@ -237,7 +237,7 @@
       <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><path d="M12 2L3 7v5c0 5.25 3.75 10.15 9 11.35C17.25 22.15 21 17.25 21 12V7L12 2z" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
       <span>Роли</span>
     </button>
-    <button type="button" class="nav-btn" onclick="switchTab('create',this)" data-tab="create" aria-label="Создать роль">
+    <button type="button" class="nav-btn" onclick="switchTab('create',this)" data-tab="create" data-group-admin style="display:none" aria-label="Создать роль">
       <svg class="nav-icon" viewBox="0 0 24 24" fill="none" aria-hidden="true"><circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="1.8"/><path d="M12 8v8M8 12h8" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
       <span>Создать</span>
     </button>
@@ -270,7 +270,7 @@
         </button>
       </div>
 
-      <div class="modal-actions-row">
+      <div class="modal-actions-row" data-group-admin style="display:none">
         <input type="text" id="manual-user-input" class="field-input" placeholder="Добавить @username вручную" autocomplete="off" aria-label="Юзернейм участника">
         <button type="button" class="btn-primary compact-btn" onclick="addManualUser()" aria-label="Добавить пользователя">+</button>
       </div>

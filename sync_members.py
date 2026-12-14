@@ -23,6 +23,7 @@ import os
 import asyncio
 from dotenv import load_dotenv
 import database as db
+from teger_core.access import display_name
 
 load_dotenv()
 
@@ -80,11 +81,11 @@ async def main():
             if user.bot:
                 continue
             
-            uname = f"@{user.username}" if user.username else (user.first_name or f"User {user.id}")
+            uname = display_name(user)
             records.append((numeric_chat_id, user.id, uname))
             count += 1
             if count % 50 == 0:
-                print(f"[{count}] Считано: {uname} (ID: {user.id})")
+                print(f"Считано участников: {count}")
 
         if records:
             await db.record_chat_users_batch(records)

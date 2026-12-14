@@ -8,7 +8,14 @@ tg.ready();
 
 let currentUser = tg.initDataUnsafe?.user || { id: 0, first_name: 'Гость' };
 const urlParams = new URLSearchParams(window.location.search);
-let chatId = urlParams.get('chat_id') || tg.initDataUnsafe?.start_param;
+const groupParam = urlParams.get('chat_id') || tg.initDataUnsafe?.start_param;
+const chatId = /^-[0-9]{1,16}$/.test(groupParam) && Number.isSafeInteger(Number(groupParam))
+  ? Number(groupParam) : null;
+let botUsername = 'tegerrbot';
+let canManageGroup = false;
+let sessionExpired = false;
+let rolesRequest = 0;
+let rosterRequest = 0;
 let allRolesCache = [];
 let chatMembersCache = [];
 let activeModalRole = null;
@@ -59,7 +66,7 @@ function restoreLastMessage() {
 // ---- Animated counter ----
 function animateCount(el, target) {
   const start = parseInt(el.textContent) || 0;
-  if (start === target) return;
+  if (start === target) { el.textContent = String(target); return; }
   const dur = 600, step = 16;
   let t = 0;
   const timer = setInterval(() => {
@@ -136,7 +143,38 @@ async function apiFetch(url, options = {}) {
   if (tg && tg.initData) {
     headers['X-Telegram-Init-Data'] = tg.initData;
   }
-  return fetch(url, { ...options, headers });
+  const response = await fetch(url, { ...options, headers, cache: 'no-store' });
+  if (!response.ok) {
+    const data = await response.json().catch(() => ({}));
+    if (response.status === 401) {
+      showExpiredSession();
+    } else if (response.status === 403) {
+      setManagement(false);
+      closeMemberModal();
+    }
+    throw new Error(data.error || 'Не удалось получить ответ от бота.');
+  }
+  return response;
+}
+
+function setManagement(allowed) {
+  canManageGroup = allowed === true;
+  document.querySelectorAll('[data-group-admin]').forEach(el => {
+    el.style.display = canManageGroup ? '' : 'none';
+  });
+}
+
+function showExpiredSession() {
+  if (sessionExpired) return;
+  sessionExpired = true;
+  closeMemberModal();
+  const notice = document.createElement('p');
+  notice.className = 'loader-state';
+  notice.setAttribute('role', 'alert');
+  notice.textContent = 'Сессия истекла. Закройте Mini App и откройте её заново из Telegram.';
+  document.querySelector('.bottom-nav').style.display = 'none';
+  _container.querySelectorAll('.tab-page').forEach(el => { el.style.display = 'none'; });
+  _container.prepend(notice);
 }
 
 async function apiPost(url, body) {
@@ -152,7 +190,7 @@ async function apiPost(url, body) {
 async function checkOwnerStatus() {
   if (!currentUser.id) return;
   try {
-    const res = await apiFetch(`/api/admin/check?user_id=${currentUser.id}`);
+    const res = await apiFetch('/api/admin/check');
     const data = await res.json();
     if (data.is_owner) {
       isOwnerUser = true;
@@ -183,24 +221,26 @@ async function fetchRoles() {
     container.innerHTML = `<div class="loader-state">Откройте Mini App из группы</div>`;
     return;
   }
+  const requestId = ++rolesRequest;
   // Show skeletons
   container.innerHTML = `<div class="skeleton-card"></div><div class="skeleton-card"></div><div class="skeleton-card"></div>`;
   try {
-    let url = `/api/roles?chat_id=${chatId}`;
-    if (currentUser && currentUser.id) {
-      const uname = currentUser.username ? `@${currentUser.username}` : (currentUser.first_name || '');
-      url += `&user_id=${currentUser.id}&username=${encodeURIComponent(uname)}`;
-    }
-    const res = await apiFetch(url);
+    const res = await apiFetch(`/api/roles?chat_id=${chatId}`);
     const data = await res.json();
+    if (sessionExpired || requestId !== rolesRequest) return;
+    setManagement(data.can_manage);
+    botUsername = data.bot_username || botUsername;
     allRolesCache = data.roles || [];
 
     animateCount(document.getElementById('stat-roles-count'), allRolesCache.length);
 
-    renderRoles(allRolesCache);
+    filterRoles();
     updateRoleSelectOptions(allRolesCache);
-  } catch {
-    container.innerHTML = `<div class="loader-state" style="color:var(--red)">Ошибка соединения</div>`;
+  } catch (error) {
+    if (sessionExpired || requestId !== rolesRequest) return;
+    allRolesCache = [];
+    setManagement(false);
+    container.textContent = error.message || 'Ошибка соединения';
   }
 }
 
@@ -296,7 +336,7 @@ function renderRoles(roles) {
     memberBtn.className = 'btn-icon';
     memberBtn.textContent = '👥';
     memberBtn.title = 'Участники';
-    memberBtn.setAttribute('aria-label', `Управление участниками роли ${role.name}`);
+    memberBtn.setAttribute('aria-label', `Участники роли ${role.name}`);
     memberBtn.addEventListener('click', () => openMemberModal(role.name));
     actionsDiv.appendChild(memberBtn);
 
@@ -305,7 +345,7 @@ function renderRoles(roles) {
     shareBtn.textContent = '🔗';
     shareBtn.title = 'Скопировать ссылку';
     shareBtn.setAttribute('aria-label', `Скопировать ссылку на роль ${role.name}`);
-    shareBtn.addEventListener('click', () => shareRoleLink(role.name));
+    shareBtn.addEventListener('click', () => shareRoleLink(role));
     actionsDiv.appendChild(shareBtn);
 
     const deleteBtn = document.createElement('button');
@@ -314,7 +354,8 @@ function renderRoles(roles) {
     deleteBtn.title = 'Удалить';
     deleteBtn.setAttribute('aria-label', `Удалить роль ${role.name}`);
     deleteBtn.addEventListener('click', () => deleteRole(role.name));
-    actionsDiv.appendChild(deleteBtn);
+    deleteBtn.dataset.groupAdmin = '';
+    if (canManageGroup) actionsDiv.appendChild(deleteBtn);
 
     card.appendChild(actionsDiv);
     frag.appendChild(card);
@@ -338,7 +379,7 @@ async function createNewRole() {
   haptic('medium');
   try {
     const data = await apiPost('/api/create', {
-      chat_id: parseInt(chatId), role_name: name, emoji: selectedRoleEmoji
+      chat_id: chatId, role_name: name, emoji: selectedRoleEmoji
     });
     if (data.status === 'success') {
       toast(`${selectedRoleEmoji} Роль «${name}» создана`);
@@ -346,61 +387,70 @@ async function createNewRole() {
       switchTab('roles', document.querySelector('.nav-btn[data-tab="roles"]'));
       fetchRoles();
     } else { toast('Роль с таким названием уже существует'); }
-  } catch { toast('Ошибка соединения'); }
+  } catch (error) { toast(error.message || 'Ошибка соединения'); }
 }
 
 // ---- Join / Leave ----
 async function joinRole(name) {
   haptic('light');
-  const username = currentUser.username ? `@${currentUser.username}` : currentUser.first_name;
+
   try {
     const data = await apiPost('/api/join', {
-      chat_id: parseInt(chatId), role_name: name,
-      user_id: currentUser.id, username
+      chat_id: chatId, role_name: name
     });
     if (data.status === 'success') { toast(`Вы вступили в роль «${name}»`); fetchRoles(); }
     else if (data.status === 'already_in') toast('Вы уже состоите в этой роли');
     else toast('Не удалось вступить в роль');
-  } catch { toast('Ошибка соединения'); }
+  } catch (error) { toast(error.message || 'Ошибка соединения'); }
 }
 
 async function leaveRole(name) {
   haptic('light');
   try {
     const data = await apiPost('/api/leave', {
-      chat_id: parseInt(chatId), role_name: name, user_id: currentUser.id
+      chat_id: chatId, role_name: name
     });
     if (data.status === 'success') { toast(`Вы покинули роль «${name}»`); fetchRoles(); }
-  } catch { toast('Ошибка соединения'); }
+  } catch (error) { toast(error.message || 'Ошибка соединения'); }
 }
 
-function shareRoleLink(name) {
+async function shareRoleLink(role) {
   haptic('medium');
-  const url = chatId
-    ? `https://t.me/tegerrbot?start=join_${name}_${chatId}`
-    : `https://t.me/tegerrbot?start=join_${name}`;
-  navigator.clipboard?.writeText(url).then(() => toast(`Ссылка на роль «${name}» скопирована`));
+  const url = `https://t.me/${botUsername}?start=role_${role.id}_${chatId}`;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast(`Ссылка на роль «${role.name}» скопирована`);
+  } catch {
+    window.prompt('Скопируйте ссылку', url);
+  }
 }
 
 async function deleteRole(name) {
   if (!confirm(`Удалить роль «${name}»?`)) return;
   haptic('medium');
   try {
-    const data = await apiPost('/api/delete', { chat_id: parseInt(chatId), role_name: name });
+    const data = await apiPost('/api/delete', { chat_id: chatId, role_name: name });
     if (data.status === 'success') { toast(`Роль «${name}» удалена`); fetchRoles(); }
-  } catch { toast('Ошибка соединения'); }
+  } catch (error) { toast(error.message || 'Ошибка соединения'); }
 }
 
 // ---- Chat members (Roster) ----
 async function fetchChatMembers() {
   if (!chatId) return;
+  const requestId = ++rosterRequest;
   try {
     const res = await apiFetch(`/api/chat_members?chat_id=${chatId}`);
     const data = await res.json();
+    if (sessionExpired || requestId !== rosterRequest) return;
+    setManagement(data.can_manage);
     chatMembersCache = data.members || [];
     animateCount(document.getElementById('stat-members-count'), chatMembersCache.length);
     renderRoster(chatMembersCache);
-  } catch {}
+  } catch (error) {
+    if (sessionExpired || requestId !== rosterRequest) return;
+    chatMembersCache = [];
+    document.getElementById('roster-list').textContent = error.message || 'Ошибка соединения';
+  }
 }
 
 function renderRoster(members) {
@@ -458,8 +508,8 @@ async function handleAddMemberManual() {
     } else {
       toast(res.error || 'Ошибка при добавлении');
     }
-  } catch {
-    toast('Ошибка соединения');
+  } catch (error) {
+    toast(error.message || 'Ошибка соединения');
   }
 }
 
@@ -468,8 +518,7 @@ async function syncAdminsFromWebApp() {
   haptic('medium');
   toast('Синхронизация админов...');
   try {
-    const res = await apiFetch(`/api/chat_members/sync?chat_id=${chatId}`);
-    const data = await res.json();
+    const data = await apiPost('/api/chat_members/sync', { chat_id: chatId });
     if (data.status === 'success') {
       toast(`Синхронизировано: ${data.synced} админов`);
       await fetchChatMembers();
@@ -477,8 +526,8 @@ async function syncAdminsFromWebApp() {
     } else {
       toast(data.error || 'Ошибка синхронизации');
     }
-  } catch {
-    toast('Ошибка соединения');
+  } catch (error) {
+    toast(error.message || 'Ошибка соединения');
   }
 }
 
@@ -523,9 +572,7 @@ async function fetchAchievements() {
   // Works with or without chatId
   if (!currentUser.id) return;
   try {
-    const url = chatId
-      ? `/api/achievements?user_id=${currentUser.id}&chat_id=${chatId}`
-      : `/api/achievements?user_id=${currentUser.id}`;
+    const url = chatId ? `/api/achievements?chat_id=${chatId}` : '/api/achievements';
     const res = await apiFetch(url);
     const data = await res.json();
     const achs = data.achievements || [];
@@ -582,7 +629,7 @@ function renderAchievements(achs) {
 async function fetchAdminStats() {
   if (!isOwnerUser) return;
   try {
-    const res = await apiFetch(`/api/admin/stats?user_id=${currentUser.id}`);
+    const res = await apiFetch('/api/admin/stats');
     const data = await res.json();
     if (data.stats) {
       animateCount(document.getElementById('admin-stat-chats'), data.stats.chats);
@@ -616,12 +663,12 @@ async function sendAdminMessage() {
 
   try {
     const data = await apiPost('/api/admin/send', {
-      user_id: currentUser.id, chat_id: chatTarget, message: text, is_global: isGlobal
+      chat_id: chatTarget, message: text, is_global: isGlobal
     });
     if (data.status === 'success') {
       haptic('medium'); toast(data.message || 'Сообщение отправлено'); saveDraftMessage();
-    } else toast(data.error || 'Ошибка отправки');
-  } catch { toast('Ошибка соединения'); }
+    } else toast(data.message || data.error || 'Ошибка отправки');
+  } catch (error) { toast(error.message || 'Ошибка соединения'); }
   finally {
     btn.disabled = false;
     btn.textContent = isGlobal ? 'Разослать во все чаты' : 'Отправить в чат';
@@ -636,11 +683,14 @@ async function openMemberModal(roleName) {
   document.getElementById('manual-user-input').value = '';
   document.getElementById('modal-search').value = '';
   document.getElementById('modal-backdrop').classList.add('open');
+  document.getElementById('modal-members-list').textContent = 'Обновляю список...';
+  document.getElementById('modal-aliases-container').style.display = 'none';
   await fetchChatMembers();
+  if (roleName !== activeModalRole || sessionExpired) return;
   renderModalMembers(chatMembersCache);
-  
+
   // Алиасы
-  if (isOwnerUser && chatId) {
+  if (canManageGroup && chatId) {
     document.getElementById('modal-aliases-container').style.display = 'block';
     await loadAliases(roleName);
   } else {
@@ -652,7 +702,7 @@ async function loadAliases(roleName) {
   try {
     const res = await apiFetch(`/api/aliases?chat_id=${chatId}&role_name=${encodeURIComponent(roleName)}`);
     const data = await res.json();
-    renderAliases(data.aliases || []);
+    if (activeModalRole === roleName && !sessionExpired) renderAliases(data.aliases || []);
   } catch (e) {
     console.error(e);
   }
@@ -678,10 +728,10 @@ async function addAlias() {
   const inp = document.getElementById('manual-alias-input');
   const aliasName = inp.value.trim();
   if (!aliasName || !activeModalRole) return;
-  
+
   try {
     const data = await apiPost('/api/aliases', {
-      chat_id: parseInt(chatId), role_name: activeModalRole, alias_name: aliasName
+      chat_id: chatId, role_name: activeModalRole, alias_name: aliasName
     });
     if (data.status === 'success') {
       toast('Алиас добавлен');
@@ -690,14 +740,14 @@ async function addAlias() {
     } else {
       toast('Ошибка или алиас существует');
     }
-  } catch { toast('Ошибка'); }
+  } catch (error) { toast(error.message || 'Не удалось выполнить действие'); }
 }
 
 async function deleteAlias(aliasName) {
   if (!confirm(`Удалить алиас "${aliasName}"?`)) return;
   try {
     const data = await apiPost('/api/delete_alias', {
-      chat_id: parseInt(chatId), alias_name: aliasName
+      chat_id: chatId, alias_name: aliasName
     });
     if (data.status === 'success') {
       toast('Алиас удален');
@@ -705,7 +755,7 @@ async function deleteAlias(aliasName) {
     } else {
       toast('Ошибка удаления');
     }
-  } catch { toast('Ошибка'); }
+  } catch (error) { toast(error.message || 'Не удалось выполнить действие'); }
 }
 
 function closeMemberModal(event) {
@@ -725,13 +775,11 @@ function renderModalMembers(members) {
   if (!members.length) { el.innerHTML = `<div class="loader-state">Список пуст</div>`; return; }
 
   const role = allRolesCache.find(r => r.name === activeModalRole);
-  const memberIds = role?.members.map(m => m.user_id) || [];
-  const memberNames = role?.members.map(m => m.username?.toLowerCase()) || [];
+  const memberIds = new Set((role?.members || []).map(m => m.user_id));
 
   const frag = document.createDocumentFragment();
   members.forEach(m => {
-    const inRole = (m.user_id && memberIds.includes(m.user_id)) ||
-                   (m.username && memberNames.includes(m.username.toLowerCase()));
+    const inRole = memberIds.has(m.user_id);
 
     const row = document.createElement('div');
     row.className = 'modal-member-row';
@@ -754,34 +802,52 @@ function renderModalMembers(members) {
     }
 
     row.appendChild(nameEl);
-    row.appendChild(btn);
+    if (canManageGroup) row.appendChild(btn);
+    else if (inRole) row.append('В роли');
     frag.appendChild(row);
   });
   el.appendChild(frag);
 }
 
+let editingMembership = false;
+async function editMember(roleName, url, fields, successLabel) {
+  if (!roleName || !canManageGroup || editingMembership) return;
+  editingMembership = true;
+  try {
+    const data = await apiPost(url, { chat_id: chatId, role_name: roleName, ...fields });
+    if (data.status === 'success') {
+      toast(data.count === 0 ? 'Участник уже в роли' : successLabel);
+    } else if (data.status === 'already_in') {
+      toast('Участник уже в роли');
+    } else if (data.status === 'not_in') {
+      toast('Участник уже вышел из роли');
+    } else {
+      toast('Не удалось изменить состав');
+      return;
+    }
+    await Promise.all([fetchRoles(), fetchChatMembers()]);
+    if (!sessionExpired && activeModalRole === roleName) {
+      document.getElementById('manual-user-input').value = '';
+      filterModalMembers();
+    }
+  } catch (error) {
+    toast(error.message || 'Не удалось изменить состав');
+  } finally {
+    editingMembership = false;
+  }
+}
+
 async function toggleMember(roleName, userId, username, add) {
   haptic('light');
-  try {
-    const data = await apiPost(add ? '/api/join' : '/api/leave', {
-      chat_id: parseInt(chatId), role_name: roleName, user_id: userId, username
-    });
-    if (data.status === 'success') {
-      toast(add ? `${username} добавлен` : `${username} удалён`);
-      await fetchRoles();
-      await fetchChatMembers();
-      renderModalMembers(chatMembersCache);
-    }
-  } catch { toast('Ошибка'); }
+  return editMember(roleName, '/api/roles/member', {
+    user_id: userId, action: add ? 'add' : 'remove'
+  }, add ? `${username} добавлен` : `${username} удалён`);
 }
 
 async function addManualUser() {
-  const inp = document.getElementById('manual-user-input');
-  const val = inp.value.trim();
-  if (!val || !activeModalRole) return;
-  const clean = val.startsWith('@') ? val : `@${val}`;
-  await toggleMember(activeModalRole, null, clean, true);
-  inp.value = '';
+  const value = document.getElementById('manual-user-input').value.trim();
+  if (!value) return;
+  return editMember(activeModalRole, '/api/chat_members/add', { username: value }, 'Состав обновлён');
 }
 
 // ---- PC scroll for emoji ----
@@ -794,8 +860,8 @@ document.querySelectorAll('.emoji-row').forEach(el => {
 
 
 // ---- Boot ----
+setManagement(false);
 checkOwnerStatus();
 fetchRoles();
-fetchChatMembers();
 // Проверяем новые ачивки в фоне при старте (для уведомлений в Mini App)
 setTimeout(() => fetchAchievements(), 1500);

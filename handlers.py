@@ -16,12 +16,14 @@ from cachetools import TTLCache
 
 import database as db
 from cleaner import (
-    reply_temp, schedule_delete, _safe_delete_message, _track_task, menu_tracker,
+    reply_temp, _safe_delete_message, _track_task, menu_tracker, stop_background_tasks, schedule_delete,
     TIMEOUT_WARNING, TIMEOUT_USAGE, TIMEOUT_SUCCESS, TIMEOUT_SYNC, TIMEOUT_MENU
 )
 
-# Кэш результатов check_admin: ключ (chat_id, user_id) → True/False, 60 сек
-_admin_cache: TTLCache = TTLCache(maxsize=512, ttl=60)
+from aiogram.exceptions import TelegramBadRequest
+from teger_core.access import check_is_owner, display_name, group_member, is_group_admin
+from teger_core.formatting import format_roles_list, format_user_mention
+from teger_core.party_cards import card_lock, format_party_message, handle_party_callback, render_card
 
 # Ограничители частоты и лимиты массовых упоминаний
 SEND_COOLDOWN_SECONDS = 30
@@ -30,9 +32,9 @@ ROLE_CALL_COOLDOWN_SECONDS = 30
 MAX_MENTIONS_LIMIT = 50
 LARGE_ROLE_THRESHOLD = 10
 
-_send_cooldowns: dict[int, float] = {}
-_all_cooldowns: dict[int, float] = {}
-_role_call_cooldowns: dict[tuple[int, str], float] = {}
+_send_cooldowns = TTLCache(maxsize=8192, ttl=SEND_COOLDOWN_SECONDS)
+_all_cooldowns = TTLCache(maxsize=8192, ttl=ALL_COOLDOWN_SECONDS)
+_role_call_cooldowns = TTLCache(maxsize=8192, ttl=ROLE_CALL_COOLDOWN_SECONDS)
 
 router = Router()
 
@@ -43,7 +45,7 @@ async def sync_chat_administrators(bot: Bot, chat_id: int) -> int:
         records = []
         for admin in admins:
             if not admin.user.is_bot:
-                uname = f"@{admin.user.username}" if admin.user.username else admin.user.first_name
+                uname = display_name(admin.user)
                 records.append((chat_id, admin.user.id, uname))
         if records:
             await db.record_chat_users_batch(records)
@@ -100,7 +102,7 @@ async def on_bot_added(event: ChatMemberUpdated, bot: Bot):
         # 2. Запоминаем того, кто добавил бота
         if event.from_user and not event.from_user.is_bot:
             u = event.from_user
-            uname = f"@{u.username}" if u.username else u.first_name
+            uname = display_name(u)
             await db.record_chat_user(chat_id, u.id, uname)
 
         # 3. Отправляем онбординг-сообщение с перекличкой
@@ -132,11 +134,11 @@ async def checkin_cmd(message: Message, bot: Bot = None):
     chat_id = message.chat.id
     # Запускаем синхронизацию админов в фоне, чтобы не задерживать отправку сообщения
     if bot:
-        asyncio.create_task(sync_chat_administrators(bot, chat_id))
+        _track_task(asyncio.create_task(sync_chat_administrators(bot, chat_id)))
 
     if message.from_user and not message.from_user.is_bot:
         u = message.from_user
-        uname = f"@{u.username}" if u.username else u.first_name
+        uname = display_name(u)
         await db.record_chat_user(chat_id, u.id, uname)
 
     count = await db.get_chat_users_count(chat_id)
@@ -151,12 +153,11 @@ async def checkin_cmd(message: Message, bot: Bot = None):
 async def cb_checkin(query: CallbackQuery):
     """Обработка нажатия на кнопку 'Я в чате'."""
     try:
-        parts = query.data.split(":")
-        chat_id = int(parts[2])
-    except Exception:
-        chat_id = query.message.chat.id if query.message and query.message.chat else 0
+        chat_id = int(query.data.split(":")[2])
+    except (AttributeError, ValueError, IndexError):
+        chat_id = None
 
-    if not chat_id:
+    if not chat_id or chat_id >= 0 or not query.message or query.message.chat.id != chat_id:
         await safe_answer(query, "❌ Ошибка чата")
         return
 
@@ -164,7 +165,7 @@ async def cb_checkin(query: CallbackQuery):
     if not user:
         return
 
-    uname = f"@{user.username}" if user.username else user.first_name
+    uname = display_name(user)
     is_new, total_count = await db.checkin_chat_user(chat_id, user.id, uname)
 
     if is_new:
@@ -187,7 +188,7 @@ async def on_user_joined(event: ChatMemberUpdated):
     if event.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP):
         user = event.new_chat_member.user
         if user and not user.is_bot:
-            uname = f"@{user.username}" if user.username else user.first_name
+            uname = display_name(user)
             await db.record_chat_user(event.chat.id, user.id, uname)
 
 @router.message(F.new_chat_members)
@@ -197,7 +198,7 @@ async def on_new_chat_members(message: Message):
         return
     for user in message.new_chat_members:
         if not user.is_bot:
-            uname = f"@{user.username}" if user.username else user.first_name
+            uname = display_name(user)
             await db.record_chat_user(message.chat.id, user.id, uname)
 
 class UserRecorderMiddleware(BaseMiddleware):
@@ -218,9 +219,17 @@ class UserRecorderMiddleware(BaseMiddleware):
             elif hasattr(event, "user"):
                 user = event.user
 
-        if chat and getattr(chat, "type", None) in (ChatType.GROUP, ChatType.SUPERGROUP, "group", "supergroup") and user and not getattr(user, "is_bot", False):
-            uname = f"@{user.username}" if user.username else user.first_name
-            await db.record_chat_user(chat.id, user.id, uname)
+        # The check-in callback owns its registration; otherwise a first
+        # button press would always be reported as a duplicate.
+        callback = getattr(event, "callback_query", None) or event
+        payload = getattr(callback, "data", None)
+        checkin = isinstance(payload, str) and payload.startswith("cb:checkin:")
+        if (not checkin and chat and chat.type in ("group", "supergroup")
+                and user and not getattr(user, "is_bot", False)):
+            try:
+                await db.record_chat_user(chat.id, user.id, display_name(user))
+            except Exception as exc:
+                logging.warning("Directory registration unavailable (%s)", type(exc).__name__)
 
         return await handler(event, data)
 
@@ -278,8 +287,7 @@ async def process_join_achievements(bot: Bot | None, chat_id: int, user_id: int)
 
     # Мультикласс: если пользователь состоит в 3+ ролях
     try:
-        roles_with_members = await db.get_roles_with_members(chat_id)
-        user_roles_count = sum(1 for r in roles_with_members if any(m[0] == user_id for m in r.get("members", [])))
+        user_roles_count = await db.count_user_roles(chat_id, user_id)
         if user_roles_count >= 3:
             if bot:
                 await try_unlock_achievement(bot, chat_id, user_id, "multiclass")
@@ -300,10 +308,10 @@ async def process_join_achievements(bot: Bot | None, chat_id: int, user_id: int)
         logging.debug(f"Error checking night_shift: {e}")
 
 async def send_smart_message(
-    bot: Bot, 
-    chat_id: int, 
-    html_text: str, 
-    reply_markup: InlineKeyboardMarkup | None = None, 
+    bot: Bot,
+    chat_id: int,
+    html_text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
     reply_to_message_id: int | None = None,
     receiver_user_id: int | None = None
 ) -> Message:
@@ -323,10 +331,13 @@ async def send_smart_message(
                 reply_markup=reply_markup,
                 receiver_user_id=receiver_user_id
             )
-        except Exception as e:
-            logging.debug(f"Native ephemeral send_message fallback: {e}")
+        except Exception as exc:
+            # Fallback only for a definite unsupported feature. Do not retry
+            # ambiguous network failures or turn personal content into a group post.
+            if not isinstance(exc, TelegramBadRequest) and "unsupported parameter" not in str(exc).lower():
+                raise
+            chat_id = receiver_user_id
 
-    # 2. Стандартная отправка в чат
     return await bot.send_message(
         chat_id=chat_id,
         text=safe_text,
@@ -335,11 +346,11 @@ async def send_smart_message(
     )
 
 async def edit_smart_message(
-    bot: Bot, 
-    chat_id: int, 
+    bot: Bot,
+    chat_id: int,
     message_id: int,
-    html_text: str, 
-    reply_markup: InlineKeyboardMarkup | None = None, 
+    html_text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
     receiver_user_id: int | None = None
 ) -> Message | bool:
     """Редактирует сообщение, поддерживая нативные эфемерные сообщения и стандартные сообщения."""
@@ -349,19 +360,14 @@ async def edit_smart_message(
     if receiver_user_id:
         try:
             return await bot.edit_ephemeral_message_text(
-                chat_id=chat_id,
-                receiver_user_id=receiver_user_id,
-                ephemeral_message_id=message_id,
-                text=safe_text,
-                parse_mode=ParseMode.HTML,
-                reply_markup=reply_markup
+                chat_id=chat_id, receiver_user_id=receiver_user_id,
+                ephemeral_message_id=message_id, text=safe_text,
+                parse_mode=ParseMode.HTML, reply_markup=reply_markup,
             )
-        except TelegramBadRequest as e:
-            if "message is not modified" in str(e).lower():
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc).lower():
                 return True
-            logging.debug(f"edit_ephemeral_message_text bad request: {e}")
-        except Exception as e:
-            logging.debug(f"edit_ephemeral_message_text failed: {e}")
+            raise
 
     try:
         return await bot.edit_message_text(
@@ -381,7 +387,7 @@ def get_main_menu_keyboard(chat_id: int, is_private: bool = False, owner_id: int
     webapp_url = os.getenv("WEBAPP_URL")
     username = bot_username or get_bot_username()
     buttons = []
-    
+
     if webapp_url:
         if is_private:
             url = f"{webapp_url}?chat_id={chat_id}"
@@ -390,7 +396,7 @@ def get_main_menu_keyboard(chat_id: int, is_private: bool = False, owner_id: int
             tg_app_link = f"https://t.me/{username}?startapp={chat_id}"
             btn = InlineKeyboardButton(text="📱 Открыть Mini App", url=tg_app_link)
         buttons.append([btn])
-    
+
     owner_suffix = f":{owner_id}" if owner_id is not None else ""
 
     # 2 РЯД: Список ролей + Обновить
@@ -398,7 +404,7 @@ def get_main_menu_keyboard(chat_id: int, is_private: bool = False, owner_id: int
         InlineKeyboardButton(text="📋 Список ролей", callback_data=f"cb:list:{chat_id}{owner_suffix}"),
         InlineKeyboardButton(text="🔄 Обновить", callback_data=f"cb:menu:{chat_id}{owner_suffix}")
     ])
-    
+
     # 3 РЯД: Справка + (если группа) Открыть в ЛС
     row_3 = [
         InlineKeyboardButton(text="❓ Справка", callback_data=f"cb:help:{chat_id}{owner_suffix}")
@@ -412,7 +418,7 @@ def get_main_menu_keyboard(chat_id: int, is_private: bool = False, owner_id: int
         buttons.append([
             InlineKeyboardButton(text="❌ Закрыть меню", callback_data=f"cb:close:{chat_id}{owner_suffix}")
         ])
-    
+
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
 
@@ -439,12 +445,6 @@ def get_back_keyboard(chat_id: int, is_private: bool = False, owner_id: int | No
     buttons.append(back_row)
     return InlineKeyboardMarkup(inline_keyboard=buttons)
 
-def format_user_mention(user_id: int, username: str) -> str:
-    """Форматирует упоминание пользователя в HTML."""
-    if username and username.startswith("@"):
-        return html.escape(username)
-    safe_name = html.escape(username) if username else f"User {user_id}"
-    return f'<a href="tg://user?id={user_id}">{safe_name}</a>'
 
 async def is_group(message: Message) -> bool:
     if message.chat.type == ChatType.PRIVATE:
@@ -453,14 +453,7 @@ async def is_group(message: Message) -> bool:
     return True
 
 async def check_admin(bot: Bot, message: Message) -> bool:
-    key = (message.chat.id, message.from_user.id)
-    cached = _admin_cache.get(key)
-    if cached is not None:
-        return cached
-    member = await bot.get_chat_member(chat_id=message.chat.id, user_id=message.from_user.id)
-    result = member.status in ['administrator', 'creator']
-    _admin_cache[key] = result
-    return result
+    return bool(message.from_user and await is_group_admin(bot, message.chat.id, message.from_user.id))
 
 async def build_menu_text(chat_id: int, target_user: User | None = None) -> str:
     roles = await db.get_all_roles(chat_id)
@@ -468,7 +461,7 @@ async def build_menu_text(chat_id: int, target_user: User | None = None) -> str:
 
     user_str = ""
     if target_user:
-        uname = f"@{target_user.username}" if target_user.username else target_user.first_name
+        uname = display_name(target_user)
         user_str = f" (для {format_user_mention(target_user.id, uname)})"
 
     return (
@@ -480,91 +473,52 @@ async def build_menu_text(chat_id: int, target_user: User | None = None) -> str:
     )
 
 async def build_roles_list_html(chat_id: int) -> str:
-    """Генерирует HTML список ролей и участников за 1 запрос к БД."""
-    roles_with_members = await db.get_roles_with_members(chat_id)
-    if not roles_with_members:
-        return (
-            "📋 <b>Список ролей группы:</b>\n\n"
-            "<i>В этой группе пока нет ролей.</i>\n\n"
-            "Администратор может создать роль: <code>/create &lt;название&gt;</code>"
-        )
-    lines = ["📋 <b>Список ролей группы:</b>\n"]
-    for r in roles_with_members:
-        emoji = r.get("emoji", "🛡️")
-        name = r["name"]
-        members = r.get("members", [])
-        if members:
-            m_names = ", ".join(format_user_mention(uid, uname) for uid, uname in members)
-            lines.append(f"{emoji} <b>{html.escape(name)}</b> ({len(members)}):\n<blockquote>{m_names}</blockquote>")
-        else:
-            lines.append(f"{emoji} <b>{html.escape(name)}</b> <i>(нет участников)</i>")
-    return "\n".join(lines)
-    if not roles_with_members:
-        return (
-            "📋 <b>Список ролей группы:</b>\n\n"
-            "<i>В этой группе пока нет ролей.</i>\n\n"
-            "Администратор может создать роль: <code>/create &lt;название&gt;</code>"
-        )
-    lines = ["📋 <b>Список ролей группы:</b>\n"]
-    for r in roles_with_members:
-        emoji = r.get("emoji", "🛡️")
-        name = r["name"]
-        members = r.get("members", [])
-        if members:
-            m_names = ", ".join(format_user_mention(uid, uname) for uid, uname in members)
-            lines.append(f"{emoji} <b>{html.escape(name)}</b> ({len(members)}):\n<blockquote>{m_names}</blockquote>")
-        else:
-            lines.append(f"{emoji} <b>{html.escape(name)}</b> <i>(нет участников)</i>")
-    return "\n".join(lines)
+    return format_roles_list(await db.get_roles_with_members(chat_id))
 
 @router.message(CommandStart())
 async def start_cmd(message: Message, command: CommandObject):
     chat_id = message.chat.id
     is_priv = (message.chat.type == ChatType.PRIVATE)
-    
-    if command.args and command.args.startswith("menu_"):
-        try:
-            target_chat_id = int(command.args[5:])
-            html_text = await build_menu_text(target_chat_id, target_user=message.from_user)
-            keyboard = get_main_menu_keyboard(
-                target_chat_id,
-                is_private=True,
-                owner_id=message.from_user.id
-            )
-            await send_smart_message(message.bot, chat_id, html_text, reply_markup=keyboard)
-            return
-        except Exception as e:
-            logging.error(f"Error opening menu in PM: {e}")
 
-    if command.args and command.args.startswith("join_"):
-        role_raw = command.args[5:]
-        target_chat_id = chat_id
-        
-        if "_" in role_raw:
-            parts = role_raw.rsplit("_", 1)
-            possible_role = parts[0]
-            try:
-                target_chat_id = int(parts[1])
-                role_name = possible_role
-            except ValueError:
-                role_name = role_raw
-        else:
-            role_name = role_raw
-
+    args = command.args or ""
+    if args.startswith(("menu_", "join_", "role_")):
         user = message.from_user
-        username = f"@{user.username}" if user.username else user.first_name
-        res = await db.join_role(target_chat_id, role_name, user.id, username)
-        
+        try:
+            prefix, payload = args.split("_", 1)
+            if prefix == "menu":
+                target_chat_id = int(payload)
+            else:
+                role_name, group_id = payload.rsplit("_", 1)
+                target_chat_id = int(group_id)
+        except ValueError:
+            await message.reply("Ссылка устарела. Откройте меню из группы.")
+            return
+        if not is_priv or not user or not (-2**53 < target_chat_id < 0) or not await group_member(message.bot, target_chat_id, user.id):
+            await message.reply("Не удалось подтвердить участие. Откройте бота из нужной группы.")
+            return
+        if prefix == "menu":
+            text = await build_menu_text(target_chat_id, target_user=user)
+            keyboard = get_main_menu_keyboard(target_chat_id, is_private=True, owner_id=user.id)
+            await send_smart_message(message.bot, chat_id, text, reply_markup=keyboard)
+            return
+        if prefix == "role":
+            if not role_name.isascii() or not role_name.isdigit() or len(role_name) > 18:
+                await message.reply("Некорректная ссылка на роль.")
+                return
+            role_name = await db.get_role_name_by_id(target_chat_id, int(role_name))
+            if not role_name:
+                await message.reply("Эта роль больше не существует.")
+                return
+        res = await db.join_role(target_chat_id, role_name, user.id, display_name(user))
+        safe_name = html.escape(role_name)
         if res == "success":
-            await message.reply(f"🎉 Вы вступили в роль 🛡️ <b>{html.escape(role_name)}</b>!", parse_mode=ParseMode.HTML)
+            await message.reply(f"🎉 Вы вступили в роль <b>{safe_name}</b>!", parse_mode=ParseMode.HTML)
             await process_join_achievements(message.bot, target_chat_id, user.id)
-            return
         elif res == "already_in":
-            await message.reply(f"ℹ️ Вы уже состоите в роли <b>{html.escape(role_name)}</b>.", parse_mode=ParseMode.HTML)
-            return
-        elif res == "not_found":
-            await message.reply(f"❌ Роль <b>{html.escape(role_name)}</b> не найдена в этой группе.", parse_mode=ParseMode.HTML)
-            return
+            await message.reply(f"Вы уже состоите в роли <b>{safe_name}</b>.", parse_mode=ParseMode.HTML)
+        else:
+            await message.reply("Эта роль больше не существует.")
+        return
 
     html_text = await build_menu_text(chat_id, target_user=message.from_user)
     keyboard = get_main_menu_keyboard(
@@ -574,19 +528,18 @@ async def start_cmd(message: Message, command: CommandObject):
     )
 
     if not is_priv:
-        asyncio.create_task(sync_chat_administrators(message.bot, chat_id))
+        _track_task(asyncio.create_task(sync_chat_administrators(message.bot, chat_id)))
 
     sent_msg = await send_smart_message(
-        message.bot, 
-        chat_id, 
-        html_text, 
-        reply_markup=keyboard, 
+        message.bot,
+        chat_id,
+        html_text,
+        reply_markup=keyboard,
         receiver_user_id=message.from_user.id if not is_priv and message.from_user else None
     )
     if not is_priv and message.from_user:
-        if sent_msg and hasattr(sent_msg, 'message_id'):
-            await menu_tracker.register_menu(message.bot, chat_id, message.from_user.id, sent_msg.message_id, auto_close_delay=TIMEOUT_MENU)
-        asyncio.create_task(_safe_delete_message(message.bot, chat_id, message.message_id))
+        await _track_menu(message.bot, chat_id, message.from_user.id, sent_msg)
+        _track_task(asyncio.create_task(_safe_delete_message(message.bot, chat_id, message.message_id)))
 
 
 @router.message(Command("help"))
@@ -599,10 +552,10 @@ async def help_cmd(message: Message):
 
     # Мгновенно удаляем команду пользователя из группы, чтобы не засорять чат
     if not is_priv and message.message_id:
-        asyncio.create_task(_safe_delete_message(message.bot, chat_id, message.message_id, receiver_user_id=owner_id))
+        _track_task(asyncio.create_task(_safe_delete_message(message.bot, chat_id, message.message_id, receiver_user_id=owner_id)))
 
     if not is_priv:
-        asyncio.create_task(sync_chat_administrators(message.bot, chat_id))
+        _track_task(asyncio.create_task(sync_chat_administrators(message.bot, chat_id)))
 
     html_text = await build_menu_text(chat_id, target_user=user)
     keyboard = get_main_menu_keyboard(
@@ -612,15 +565,25 @@ async def help_cmd(message: Message):
     )
 
     sent_msg = await send_smart_message(
-        message.bot, 
-        chat_id, 
-        html_text, 
-        reply_markup=keyboard, 
+        message.bot,
+        chat_id,
+        html_text,
+        reply_markup=keyboard,
         receiver_user_id=owner_id if not is_priv else None
     )
     if not is_priv and owner_id:
-        if sent_msg and hasattr(sent_msg, 'message_id'):
-            await menu_tracker.register_menu(message.bot, chat_id, owner_id, sent_msg.message_id, auto_close_delay=TIMEOUT_MENU)
+        await _track_menu(message.bot, chat_id, owner_id, sent_msg)
+
+async def _track_menu(bot, chat_id, user_id, message):
+    if not message or message.chat.id != chat_id:
+        return
+    eph = getattr(message, "ephemeral_message_id", None)
+    if eph or message.message_id:
+        await menu_tracker.register_menu(
+            bot, chat_id, user_id, message.message_id, auto_close_delay=TIMEOUT_MENU,
+            ephemeral_message_id=eph,
+        )
+
 
 async def safe_answer(query: CallbackQuery, text: str | None = None):
     try:
@@ -628,49 +591,85 @@ async def safe_answer(query: CallbackQuery, text: str | None = None):
     except Exception:
         pass
 
+async def _menu_context(query: CallbackQuery):
+    msg, user = query.message, query.from_user
+    try:
+        _, _, raw_id, *suffix = query.data.split(":")
+        chat_id = int(raw_id)
+        owner = int(suffix[0]) if suffix else None
+        if len(suffix) > 1 or not chat_id or not msg or not user:
+            raise ValueError
+    except (ValueError, AttributeError):
+        await safe_answer(query, "Обновите меню командой /menu.")
+        return None
+    private = msg.chat.type == ChatType.PRIVATE
+    if owner is not None and owner != user.id:
+        await safe_answer(query, "Это чужое меню. Откройте своё: /menu.")
+        return None
+    if private:
+        if msg.chat.id != user.id or (chat_id != user.id and not await group_member(query.bot, chat_id, user.id)):
+            await safe_answer(query, "Откройте меню заново из группы.")
+            return None
+    elif chat_id != msg.chat.id:
+        await safe_answer(query, "Откройте исходную карточку в группе.")
+        return None
+    return chat_id, private, owner
+
+
+async def _show_menu(query, context, text, keyboard):
+    chat_id, private, owner = context
+    msg = query.message
+    try:
+        if not private and owner is None:
+            # Shared welcome/check-in card stays intact for other participants.
+            sent = await send_smart_message(
+                query.bot, chat_id, text, reply_markup=keyboard, receiver_user_id=query.from_user.id
+            )
+            await _track_menu(query.bot, chat_id, query.from_user.id, sent)
+        else:
+            eph = getattr(msg, "ephemeral_message_id", None)
+            await edit_smart_message(
+                query.bot, msg.chat.id, eph or msg.message_id, text, reply_markup=keyboard,
+                receiver_user_id=owner if eph else None,
+            )
+    except Exception as exc:
+        logging.warning("Could not display menu (%s)", type(exc).__name__)
+        await safe_answer(query, "Откройте личный чат с ботом и нажмите /start.")
+        return
+    await safe_answer(query)
+
+
 @router.callback_query(F.data.startswith("cb:menu:"))
 async def cb_menu(query: CallbackQuery):
-    parts = query.data.split(":")
-    chat_id = int(parts[2])
-    owner_id = int(parts[3]) if len(parts) > 3 and (parts[3].isdigit() or (parts[3].startswith("-") and parts[3][1:].isdigit())) else None
-
-    is_priv = (query.message.chat.type == ChatType.PRIVATE) if query.message else False
+    context = await _menu_context(query)
+    if not context:
+        return
+    chat_id, private, _ = context
     text = await build_menu_text(chat_id, target_user=query.from_user)
-    keyboard = get_main_menu_keyboard(chat_id, is_private=is_priv, owner_id=owner_id)
+    keyboard = get_main_menu_keyboard(chat_id, is_private=private, owner_id=query.from_user.id)
+    await _show_menu(query, context, text, keyboard)
 
-    if query.message:
-        try:
-            await edit_smart_message(query.message.bot, chat_id, query.message.message_id, text, reply_markup=keyboard, receiver_user_id=owner_id or query.from_user.id)
-        except Exception:
-            pass
-    await safe_answer(query, "Обновлено")
 
 @router.callback_query(F.data.startswith("cb:list:"))
 async def cb_list(query: CallbackQuery):
-    parts = query.data.split(":")
-    chat_id = int(parts[2])
-    owner_id = int(parts[3]) if len(parts) > 3 and (parts[3].isdigit() or (parts[3].startswith("-") and parts[3][1:].isdigit())) else None
+    context = await _menu_context(query)
+    if not context:
+        return
+    chat_id, private, _ = context
+    text = await build_roles_list_html(chat_id)
+    keyboard = get_back_keyboard(chat_id, is_private=private, owner_id=query.from_user.id)
+    await _show_menu(query, context, text, keyboard)
 
-    is_priv = (query.message.chat.type == ChatType.PRIVATE) if query.message else False
-    html_text = await build_roles_list_html(chat_id)
-    keyboard = get_back_keyboard(chat_id, is_private=is_priv, owner_id=owner_id)
-
-    if query.message:
-        try:
-            await edit_smart_message(query.message.bot, chat_id, query.message.message_id, html_text, reply_markup=keyboard, receiver_user_id=owner_id or query.from_user.id)
-        except Exception:
-            pass
-    await safe_answer(query)
 
 @router.callback_query(F.data.startswith("cb:help:"))
 async def cb_help_unified(query: CallbackQuery):
-    parts = query.data.split(":")
-    chat_id = int(parts[2])
-    owner_id = int(parts[3]) if len(parts) > 3 and (parts[3].isdigit() or (parts[3].startswith("-") and parts[3][1:].isdigit())) else None
-
-    is_priv = (query.message.chat.type == ChatType.PRIVATE) if query.message else False
+    context = await _menu_context(query)
+    if not context:
+        return
+    chat_id, is_priv, _ = context
+    owner_id = query.from_user.id
     bot_user = html.escape(get_bot_username())
-    
+
     help_text = (
         "❓ <b>Справка по командам</b>\n\n"
         "👑 <b>Для администраторов:</b>\n"
@@ -693,12 +692,7 @@ async def cb_help_unified(query: CallbackQuery):
         f"⚡ <b>Быстрый вызов (Inline):</b> <code>@{bot_user} dev</code>"
     )
     keyboard = get_back_keyboard(chat_id, is_private=is_priv, owner_id=owner_id)
-    if query.message:
-        try:
-            await edit_smart_message(query.message.bot, chat_id, query.message.message_id, help_text, reply_markup=keyboard, receiver_user_id=owner_id or query.from_user.id)
-        except Exception:
-            pass
-    await safe_answer(query)
+    await _show_menu(query, context, help_text, keyboard)
 
 @router.callback_query(F.data.startswith("cb:close:"))
 async def cb_close(query: CallbackQuery):
@@ -717,7 +711,7 @@ async def cb_close(query: CallbackQuery):
         except Exception:
             pass
 
-    if chat_id and msg_id:
+    if chat_id and (msg_id or eph_id):
         await menu_tracker.close_menu(query.bot, chat_id, user_id, msg_id, ephemeral_message_id=eph_id)
 
 
@@ -726,7 +720,7 @@ async def cb_close(query: CallbackQuery):
 async def inline_query_handler(query: InlineQuery):
     try:
         query_text = query.query.strip().lower()
-        
+
         webapp_url = os.getenv("WEBAPP_URL")
         if webapp_url:
             default_thumb = f"{webapp_url.rstrip('/')}/assets/teger.png"
@@ -762,7 +756,7 @@ async def inline_query_handler(query: InlineQuery):
             p_slots = 5
             p_title_parts = []
             for a in p_args:
-                if a.isdigit() and 2 <= int(a) <= 10:
+                if a.isdecimal() and len(a) <= 2 and 2 <= int(a) <= 10:
                     p_slots = int(a)
                 else:
                     p_title_parts.append(a)
@@ -895,7 +889,7 @@ async def create_role(message: Message, command: CommandObject, bot: Bot):
         )
         await reply_temp(
             message,
-            f"✅ Роль 🛡️ <b>{html.escape(role_name)}</b> успешно создана!", 
+            f"✅ Роль 🛡️ <b>{html.escape(role_name)}</b> успешно создана!",
             delay=TIMEOUT_SUCCESS,
             reply_markup=keyboard
         )
@@ -936,7 +930,7 @@ async def join_role(message: Message, command: CommandObject):
     chat_id = message.chat.id
     role_name = await db.resolve_role_name(chat_id, raw_name)
     user = message.from_user
-    username = f"@{user.username}" if user.username else user.first_name
+    username = display_name(user)
 
     result = await db.join_role(chat_id, role_name, user.id, username)
 
@@ -974,8 +968,8 @@ async def list_roles(message: Message):
 
     # Мгновенно удаляем команду пользователя
     if message.message_id:
-        asyncio.create_task(_safe_delete_message(message.bot, chat_id, message.message_id, receiver_user_id=user_id))
-    
+        _track_task(asyncio.create_task(_safe_delete_message(message.bot, chat_id, message.message_id, receiver_user_id=user_id)))
+
     html_text = await build_roles_list_html(chat_id)
     keyboard = get_main_menu_keyboard(
         chat_id,
@@ -984,27 +978,20 @@ async def list_roles(message: Message):
     )
 
     sent_msg = await send_smart_message(
-        message.bot, 
-        chat_id, 
-        html_text, 
-        reply_markup=keyboard, 
+        message.bot,
+        chat_id,
+        html_text,
+        reply_markup=keyboard,
         receiver_user_id=user_id
     )
     if message.from_user:
-        if sent_msg and hasattr(sent_msg, 'message_id'):
-            await menu_tracker.register_menu(message.bot, chat_id, message.from_user.id, sent_msg.message_id, auto_close_delay=TIMEOUT_MENU)
+        await _track_menu(message.bot, chat_id, message.from_user.id, sent_msg)
 
 
 @router.message(Command("send"))
 async def send_custom_msg(message: Message, command: CommandObject, bot: Bot):
-    owner_id_env = os.getenv("OWNER_ID")
-    is_owner = False
     user_id = message.from_user.id if message.from_user else 0
-    if owner_id_env and user_id:
-        try:
-            is_owner = (user_id == int(owner_id_env.strip()))
-        except ValueError:
-            pass
+    is_owner = check_is_owner(user_id)
 
     if not is_owner:
         if message.chat.type == ChatType.PRIVATE or not await check_admin(bot, message):
@@ -1054,8 +1041,9 @@ async def send_custom_msg(message: Message, command: CommandObject, bot: Bot):
         await bot.send_message(chat_id=target_chat_id, text=msg_text, parse_mode=ParseMode.HTML)
         _send_cooldowns[user_id] = now
         await reply_temp(message, f"✅ Сообщение успешно отправлено в <code>{target_chat_id}</code>!", delay=TIMEOUT_SUCCESS)
-    except Exception as e:
-        await reply_temp(message, f"❌ Ошибка отправки: <code>{html.escape(str(e))}</code>", delay=TIMEOUT_WARNING)
+    except Exception as exc:
+        logging.warning("Send failed (%s)", type(exc).__name__)
+        await reply_temp(message, "Не удалось отправить сообщение.", delay=TIMEOUT_WARNING)
 
 @router.message(Command("notify"))
 async def notify_role(message: Message, command: CommandObject, bot: Bot):
@@ -1074,7 +1062,7 @@ async def notify_role(message: Message, command: CommandObject, bot: Bot):
     chat_id = message.chat.id
     role_name = await db.resolve_role_name(chat_id, raw_name)
 
-    emoji = await db.get_role_emoji(chat_id, role_name)
+    emoji = html.escape(await db.get_role_emoji(chat_id, role_name))
     members = await db.get_role_members(chat_id, role_name)
 
     if not members:
@@ -1090,8 +1078,8 @@ async def notify_role(message: Message, command: CommandObject, bot: Bot):
         f"<blockquote>{mentions_str}</blockquote>"
     )
     await message.reply(text, parse_mode=ParseMode.HTML)
-    
-    sender_un = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
+
+    sender_un = display_name(message.from_user)
     await db.add_audit_log(chat_id, message.from_user.id, sender_un, "Уведомление роли", f"Роль: {role_name}")
 
 @router.message(Command("add"))
@@ -1106,7 +1094,7 @@ async def add_to_role(message: Message, command: CommandObject, bot: Bot):
             message,
             "💡 <b>Способы добавления в роль:</b>\n"
             "• <code>/add &lt;роль&gt; @username</code> (можно несколько через пробел)\n"
-            "• Ответом на сообщение человека: <code>/add &lt;роль&gt;</code>", 
+            "• Ответом на сообщение человека: <code>/add &lt;роль&gt;</code>",
             delay=TIMEOUT_USAGE
         )
         return
@@ -1115,24 +1103,23 @@ async def add_to_role(message: Message, command: CommandObject, bot: Bot):
     raw_name = args_list[0]
     chat_id = message.chat.id
     role_name = await db.resolve_role_name(chat_id, raw_name)
-    sender_un = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
+    sender_un = display_name(message.from_user)
 
     raw_usernames = args_list[1:]
     if raw_usernames:
-        added = []
-        already = []
-        for un in raw_usernames:
-            clean_un = un if un.startswith("@") else f"@{un}"
-            synthetic_id = db.get_user_id_from_username(clean_un)
-            res = await db.join_role(chat_id, role_name, synthetic_id, clean_un)
-            if res == "success":
-                added.append(html.escape(clean_un))
-                await db.add_audit_log(chat_id, message.from_user.id, sender_un, "Добавление в роль", f"{clean_un} -> {role_name}")
-            elif res == "already_in":
-                already.append(html.escape(clean_un))
-            elif res == "not_found":
-                await reply_temp(message, f"❌ Роли <b>{html.escape(role_name)}</b> не найдено.", delay=TIMEOUT_WARNING)
-                return
+        if len(raw_usernames) > 50:
+            await reply_temp(message, "Добавляйте не больше 50 человек за раз.")
+            return
+        try:
+            result = await db.add_handles(chat_id, raw_usernames, role_name, message.from_user.id, sender_un)
+        except ValueError:
+            await reply_temp(message, "Проверьте @username или ответьте на сообщение участника.")
+            return
+        if result["status"] == "not_found":
+            await reply_temp(message, "Роль не найдена в этом чате.")
+            return
+        added = result["members"]
+        already = result["existing"]
 
         msg_parts = []
         if added:
@@ -1144,7 +1131,10 @@ async def add_to_role(message: Message, command: CommandObject, bot: Bot):
 
     if message.reply_to_message:
         target_user = message.reply_to_message.from_user
-        clean_username = f"@{target_user.username}" if target_user.username else target_user.first_name
+        if not target_user or target_user.is_bot:
+            await reply_temp(message, "Ответьте на сообщение участника группы.")
+            return
+        clean_username = display_name(target_user)
         result = await db.join_role(chat_id, role_name, target_user.id, clean_username)
         user_mention = format_user_mention(target_user.id, clean_username)
 
@@ -1159,7 +1149,7 @@ async def add_to_role(message: Message, command: CommandObject, bot: Bot):
 
     await reply_temp(
         message,
-        "💡 Укажите юзернейм через @ или ответьте на сообщение:\n<code>/add &lt;роль&gt; @username</code>", 
+        "💡 Укажите юзернейм через @ или ответьте на сообщение:\n<code>/add &lt;роль&gt; @username</code>",
         delay=TIMEOUT_USAGE
     )
 
@@ -1168,7 +1158,7 @@ async def cmd_sync(message: Message, bot: Bot):
     if not await is_group(message): return
 
     if message.message_id:
-        asyncio.create_task(_safe_delete_message(bot, message.chat.id, message.message_id, receiver_user_id=message.from_user.id if message.from_user else None))
+        _track_task(asyncio.create_task(_safe_delete_message(bot, message.chat.id, message.message_id, receiver_user_id=message.from_user.id if message.from_user else None)))
 
     if not await check_admin(bot, message):
         await reply_temp(message, "⛔ Эта команда доступна только <b>администраторам</b> группы.", delay=TIMEOUT_WARNING)
@@ -1177,7 +1167,7 @@ async def cmd_sync(message: Message, bot: Bot):
     status_msg = await message.reply("🔄 Синхронизирую администраторов и участников группы...")
     synced = await sync_chat_administrators(bot, message.chat.id)
     all_users = await db.get_all_chat_users(message.chat.id)
-    
+
     await status_msg.edit_text(
         f"✅ <b>Синхронизация завершена!</b>\n\n"
         f"• Синхронизировано администраторов: <b>{synced}</b>\n"
@@ -1192,7 +1182,7 @@ async def cmd_sync(message: Message, bot: Bot):
 async def call_all_members(message: Message, bot: Bot):
     if not await is_group(message): return
     chat_id = message.chat.id
-    
+
     # Ограничение частоты для массовых упоминаний (/all, /everyone)
     now = time.monotonic()
     last_all = _all_cooldowns.get(chat_id, 0.0)
@@ -1207,9 +1197,9 @@ async def call_all_members(message: Message, bot: Bot):
 
     if message.from_user:
         user = message.from_user
-        uname = f"@{user.username}" if user.username else user.first_name
+        uname = display_name(user)
         await db.record_chat_user(chat_id, user.id, uname)
-    
+
     members = await db.get_all_chat_users(chat_id)
     if not members:
         # Автоматически пытаемся синхронизировать админов, если база пустая
@@ -1248,7 +1238,7 @@ async def call_all_members(message: Message, bot: Bot):
         )
         await message.reply(text, parse_mode=ParseMode.HTML)
     else:
-        # Разбиваем на батчи по 8 человек: гарантирует доставку push-уведомлений и защиту от лимита в 4096 символов
+        # Разбиваем на батчи по 8 человек: ограничиваем длину сообщения; уведомления зависят от Telegram
         await message.reply(f"📢 <b>Призыв ВСЕХ участников чата!</b> ({count_label} чел.):", parse_mode=ParseMode.HTML)
         batch_size = 8
         for i in range(0, len(members), batch_size):
@@ -1257,83 +1247,7 @@ async def call_all_members(message: Message, bot: Bot):
             await message.answer(f"<blockquote>{chunk_mentions}</blockquote>", parse_mode=ParseMode.HTML)
             await asyncio.sleep(0.6)
 
-def format_party_message(party: dict) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Форматирует динамически обновляемое сообщение сбора пати."""
-    title = html.escape(party["title"])
-    creator_name = html.escape(party["creator_name"])
-    max_slots = party["max_slots"]
-    status = party["status"]
-    members = party["members"]
-    joined_count = len(members)
-
-    if status == "cancelled":
-        text = (
-            f"🚫 <b>Сбор группы отменён</b>\n\n"
-            f"<blockquote>🎯 <b>Цель:</b> {title}\n"
-            f"👑 <b>Организатор:</b> {creator_name}</blockquote>"
-        )
-        return text, None
-
-    if status == "completed":
-        mentions_all = " ".join([format_user_mention(m["user_id"], m["username"]) for m in members])
-        roster_lines = "\n".join([f"{i+1}. {format_user_mention(m['user_id'], m['username'])}" for i, m in enumerate(members)])
-        text = (
-            f"🎉 <b>Группа «{title}» собрана!</b> ({joined_count}/{max_slots})\n\n"
-            f"<blockquote>🎯 <b>Цель:</b> {title}\n"
-            f"👑 <b>Организатор:</b> {creator_name}</blockquote>\n\n"
-            f"📋 <b>Состав:</b>\n"
-            f"<blockquote>{roster_lines}</blockquote>\n\n"
-            f"🔔 <b>Сбор:</b> {mentions_all}"
-        )
-        return text, None
-
-    slots_list = []
-    for i in range(max_slots):
-        if i < joined_count:
-            m = members[i]
-            user_label = format_user_mention(m["user_id"], m["username"])
-            is_creator = (m["user_id"] == party["creator_id"])
-            role_tag = " <i>(орг)</i>" if is_creator else ""
-            slots_list.append(f"{i+1}. {user_label}{role_tag}")
-        else:
-            slots_list.append(f"{i+1}. <i>свободный слот</i>")
-
-    slots_str = "\n".join(slots_list)
-    text = (
-        f"🎮 <b>Сбор группы: {title}</b> ({joined_count}/{max_slots})\n\n"
-        f"<blockquote>👑 <b>Организатор:</b> {creator_name}</blockquote>\n\n"
-        f"📋 <b>Состав:</b>\n"
-        f"<blockquote>{slots_str}</blockquote>"
-    )
-
-    kb = InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="➕ Вступить", callback_data=f"pty:join:{party['id']}"),
-            InlineKeyboardButton(text="🚪 Выйти", callback_data=f"pty:leave:{party['id']}")
-        ],
-        [
-            InlineKeyboardButton(text="⚙️ Настройки", callback_data=f"pty:settings:{party['id']}"),
-            InlineKeyboardButton(text="❌ Отменить", callback_data=f"pty:cancel:{party['id']}")
-        ]
-    ])
-    return text, kb
-
-def _get_party_settings_kb(party_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(inline_keyboard=[
-        [
-            InlineKeyboardButton(text="➕ 1 слот", callback_data=f"pty:inc_slots:{party_id}"),
-            InlineKeyboardButton(text="➖ 1 слот", callback_data=f"pty:dec_slots:{party_id}")
-        ],
-        [
-            InlineKeyboardButton(text="✏️ Изменить название", callback_data=f"pty:title_menu:{party_id}")
-        ],
-        [
-            InlineKeyboardButton(text="👤 Исключить участника", callback_data=f"pty:kick_menu:{party_id}")
-        ],
-        [
-            InlineKeyboardButton(text="◀️ Назад к сбору", callback_data=f"pty:refresh:{party_id}")
-        ]
-    ])
+router.callback_query.register(handle_party_callback, F.data.startswith("pty:"))
 
 @router.message(Command("party"))
 async def create_party_cmd(message: Message, command: CommandObject):
@@ -1344,14 +1258,17 @@ async def create_party_cmd(message: Message, command: CommandObject):
     title_parts = []
 
     for arg in args:
-        if arg.isdigit() and 2 <= int(arg) <= 10:
+        if arg.isdecimal() and len(arg) <= 2 and 2 <= int(arg) <= 10:
             max_slots = int(arg)
         else:
             title_parts.append(arg)
 
     title = " ".join(title_parts) if title_parts else "Группа"
+    if len(title) > 150:
+        await reply_temp(message, "Сократите название до 150 символов.")
+        return
     user = message.from_user
-    creator_name = f"@{user.username}" if user.username else user.first_name
+    creator_name = display_name(user)
 
     party_id = await db.create_party(
         chat_id=message.chat.id,
@@ -1363,11 +1280,14 @@ async def create_party_cmd(message: Message, command: CommandObject):
 
     party_data = await db.get_party(party_id)
     text, kb = format_party_message(party_data)
-
-    msg = await send_smart_message(message.bot, message.chat.id, text, reply_markup=kb)
-    await db.set_party_message_id(party_id, msg.message_id)
+    try:
+        msg = await send_smart_message(message.bot, message.chat.id, text, reply_markup=kb)
+        await db.set_party_message_id(party_id, msg.message_id)
+    except Exception:
+        await db.cancel_party(party_id, user.id)
+        raise
     # Мгновенно удаляем команду пользователя из группы
-    asyncio.create_task(_safe_delete_message(message.bot, message.chat.id, message.message_id))
+    _track_task(asyncio.create_task(_safe_delete_message(message.bot, message.chat.id, message.message_id)))
 
     # Ачивка за первый стак
     await db.unlock_achievement(message.chat.id, user.id, "party_starter")
@@ -1394,170 +1314,22 @@ async def change_party_title_cmd(message: Message, command: CommandObject, bot: 
 
     party_id, creator_id = p[0], p[1]
     is_creator = (message.from_user.id == creator_id)
-    is_admin = await check_admin(bot, message)
-
-    if not is_creator and not is_admin:
+    if not is_creator and not await check_admin(bot, message):
         await reply_temp(message, "⛔ Изменить название может только организатор сбора!", delay=TIMEOUT_WARNING)
         return
 
     new_title = command.args.strip()
-    updated_party = await db.update_party_title(party_id, new_title)
-    if updated_party:
-        text, kb = format_party_message(updated_party)
-        try:
-            await bot.edit_message_text(text, chat_id=message.chat.id, message_id=reply_msg_id, parse_mode=ParseMode.HTML, reply_markup=kb)
-            await reply_temp(message, f"✅ Название сбора успешно изменено на «{html.escape(new_title)}»!", delay=TIMEOUT_SUCCESS)
-        except Exception:
-            await reply_temp(message, f"✅ Название изменено на «{html.escape(new_title)}»!", delay=TIMEOUT_SUCCESS)
-
-@router.callback_query(F.data.startswith("pty:"))
-async def handle_party_callback(callback: CallbackQuery, bot: Bot):
-    parts = callback.data.split(":")
-    action = parts[1]
-    party_id = int(parts[2])
-    user = callback.from_user
-    username = f"@{user.username}" if user.username else user.first_name
-
-    party_data = await db.get_party(party_id)
-    if not party_data:
-        await callback.answer("Сбор закрыт или не найден.", show_alert=True)
+    if len(new_title) > 150:
+        await reply_temp(message, "Сократите название до 150 символов.")
         return
-
-    is_creator = (user.id == party_data["creator_id"])
-    is_admin = await check_admin(bot, callback.message)
-
-    if action == "join":
-        res, party_data = await db.join_party(party_id, user.id, username)
-        if res == "already_in":
-            await callback.answer("Вы уже состоите в этой группе.", show_alert=True)
-            return
-        elif res == "full":
-            await callback.answer("Мест больше нет.", show_alert=True)
-            return
-        elif res == "closed" or res == "not_found":
-            await callback.answer("Сбор закрыт или отменен.", show_alert=True)
-            return
-
-        await callback.answer("Вы вступили в группу.")
-        await db.unlock_achievement(callback.message.chat.id, user.id, "party_hero")
-
-        if party_data and party_data.get("status") == "completed":
-            completion_text, _ = format_party_message(party_data)
-            try:
-                await send_smart_message(callback.message.bot, callback.message.chat.id, completion_text)
-                # Удаляем интерактивную карточку набора, так как пати полностью собрана
-                if callback.message:
-                    asyncio.create_task(_safe_delete_message(callback.bot, callback.message.chat.id, callback.message.message_id))
-                return
-            except Exception as ex:
-                logging.warning(f"Failed to send completion reply: {ex}")
-
-    elif action == "leave":
-        res, party_data = await db.leave_party(party_id, user.id)
-        if res == "not_in":
-            await callback.answer("Вас нет в этой группе.", show_alert=True)
-            return
-        elif res == "not_found":
-            await callback.answer("Сбор не найден.", show_alert=True)
-            return
-
-        await callback.answer("Вы вышли из группы.")
-
-    elif action == "cancel":
-        if not is_creator and not is_admin:
-            await callback.answer("Доступ только для организатора.", show_alert=True)
-            return
-
-        _, party_data = await db.cancel_party(party_id, user.id)
-        await callback.answer("Сбор отменен.")
-        # Мгновенно удаляем карточку отмененного сбора, не засоряя чат
-        if callback.message:
-            asyncio.create_task(_safe_delete_message(callback.bot, callback.message.chat.id, callback.message.message_id))
-        return
-
-    elif action == "settings":
-        if not is_creator and not is_admin:
-            await callback.answer("Доступ только для организатора.", show_alert=True)
-            return
-
-        text = (
-            f"<b>⚙️ Настройки сбора: {html.escape(party_data['title'])}</b>\n"
-            f"Число мест: <b>{party_data['max_slots']}</b> (Занято: {len(party_data['members'])})"
-        )
-        await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=_get_party_settings_kb(party_id))
-        return
-
-    elif action == "title_menu":
-        if not is_creator and not is_admin: return
-        text = (
-            f"<b>Изменение названия сбора:</b>\n\n"
-            f"Отправьте команду ответом на сообщение сбора:\n"
-            f"<code>/party_title Новое название</code>"
-        )
-        kb = InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="◀️ Назад", callback_data=f"pty:settings:{party_id}")]
-        ])
-        await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=kb)
-        return
-
-    elif action == "inc_slots":
-        if not is_creator and not is_admin: return
-        updated = await db.update_party_slots(party_id, party_data["max_slots"] + 1)
-        if updated:
-            party_data = updated
-            await callback.answer("➕ Добавлен 1 слот")
+    async with card_lock(party_id):
+        updated = await db.update_party_title(party_id, new_title)
+        if not updated:
+            await reply_temp(message, "Сбор закрыт или название не задано.")
+        elif await render_card(bot, updated):
+            await reply_temp(message, f"Название изменено на «{html.escape(new_title)}».", delay=TIMEOUT_SUCCESS)
         else:
-            await callback.answer("Максимум 10 мест.", show_alert=True)
-            return
-        text = f"<b>⚙️ Настройки сбора: {html.escape(party_data['title'])}</b>\nЧисло мест: <b>{party_data['max_slots']}</b> (Занято: {len(party_data['members'])})"
-        await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=_get_party_settings_kb(party_id))
-        return
-
-    elif action == "dec_slots":
-        if not is_creator and not is_admin: return
-        updated = await db.update_party_slots(party_id, party_data["max_slots"] - 1)
-        if updated:
-            party_data = updated
-            await callback.answer("➖ Уменьшен 1 слот")
-        else:
-            await callback.answer("Нельзя сделать меньше задействованных мест или меньше 2.", show_alert=True)
-            return
-        text = f"<b>⚙️ Настройки сбора: {html.escape(party_data['title'])}</b>\nЧисло мест: <b>{party_data['max_slots']}</b> (Занято: {len(party_data['members'])})"
-        await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=_get_party_settings_kb(party_id))
-        return
-
-    elif action == "kick_menu":
-        if not is_creator and not is_admin: return
-        other_members = [m for m in party_data["members"] if m["user_id"] != party_data["creator_id"]]
-        if not other_members:
-            await callback.answer("В группе нет других участников.", show_alert=True)
-            return
-
-        buttons = [
-            [InlineKeyboardButton(text=f"👤 Исключить {m['username']}", callback_data=f"pty:kick:{party_id}:{m['user_id']}")]
-            for m in other_members
-        ]
-        buttons.append([InlineKeyboardButton(text="◀️ Назад", callback_data=f"pty:settings:{party_id}")])
-
-        text = f"<b>Выберите участника для исключения:</b>"
-        await callback.message.edit_text(text, parse_mode=ParseMode.HTML, reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons))
-        return
-
-    elif action == "kick":
-        if not is_creator and not is_admin: return
-        target_uid = int(parts[3])
-        _, party_data = await db.leave_party(party_id, target_uid)
-        await callback.answer("Участник исключен из группы.")
-
-    elif action == "refresh":
-        await callback.answer("Данные обновлены")
-
-    if party_data:
-        text, kb = format_party_message(party_data)
-        try:
-            await edit_smart_message(callback.message.bot, callback.message.chat.id, callback.message.message_id, text, reply_markup=kb)
-        except Exception:
-            pass
+            await reply_temp(message, "Название записано. Telegram не смог обновить карточку.")
 
 # Набор имён команд, зарегистрированных в роутере — строится один раз при старте.
 # Так dynamic_role_call никогда не обрабатывает «свои» команды.
@@ -1589,7 +1361,7 @@ async def dynamic_role_call(message: Message):
 
     if message.from_user:
         user = message.from_user
-        uname = f"@{user.username}" if user.username else user.first_name
+        uname = display_name(user)
         await db.record_chat_user(message.chat.id, user.id, uname)
 
     cmd_parts = message.text[1:].split()
@@ -1605,8 +1377,8 @@ async def dynamic_role_call(message: Message):
 
     chat_id = message.chat.id
     role_name = await db.resolve_role_name(chat_id, command_text)
-    
-    emoji = await db.get_role_emoji(chat_id, role_name)
+
+    emoji = html.escape(await db.get_role_emoji(chat_id, role_name))
     members = await db.get_role_members(chat_id, role_name)
 
     if members:
@@ -1647,6 +1419,3 @@ async def dynamic_role_call(message: Message):
             f"<blockquote>{mentions_str}</blockquote>"
         )
         await message.reply(text, parse_mode=ParseMode.HTML)
-
-
-

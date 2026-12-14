@@ -15,8 +15,21 @@ _background_tasks: set[asyncio.Task] = set()
 
 def _track_task(task: asyncio.Task) -> asyncio.Task:
     _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    task.add_done_callback(_task_done)
     return task
+
+def _task_done(task: asyncio.Task) -> None:
+    _background_tasks.discard(task)
+    if not task.cancelled() and (exc := task.exception()):
+        logger.warning("Background task failed (%s)", type(exc).__name__)
+
+
+async def stop_background_tasks() -> None:
+    pending = tuple(_background_tasks)
+    for task in pending:
+        task.cancel()
+    await asyncio.gather(*pending, return_exceptions=True)
+
 
 # Таймауты по умолчанию (в секундах)
 TIMEOUT_WARNING = 6.0       # Ошибки прав, не найдено, кулдауны
@@ -35,16 +48,16 @@ class DeleteEphemeralMessage(TelegramMethod[bool]):
     ephemeral_message_id: int
 
 async def _safe_delete_message(
-    bot: Bot, 
-    chat_id: int, 
-    message_id: int, 
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
     receiver_user_id: Optional[int] = None,
     ephemeral_message_id: Optional[int] = None
 ) -> bool:
     """Безопасно удаляет сообщение (обычное или эфемерное), подавляя ошибки отсутствия прав или уже удаленного сообщения."""
     # 1. Если передан receiver_user_id, пробуем удалить как эфемерное сообщение
-    if receiver_user_id is not None:
-        target_eph_id = ephemeral_message_id or message_id
+    if receiver_user_id is not None and ephemeral_message_id is not None:
+        target_eph_id = ephemeral_message_id
         if hasattr(bot, "delete_ephemeral_message"):
             try:
                 await bot.delete_ephemeral_message(
@@ -69,7 +82,7 @@ async def _safe_delete_message(
             ))
             return True
         except Exception:
-            pass
+            return False  # ephemeral and regular message IDs are not interchangeable
 
     # 2. Стандартное удаление через delete_message
     try:
@@ -86,9 +99,9 @@ async def _safe_delete_message(
     return False
 
 async def _delayed_delete_worker(
-    bot: Bot, 
-    chat_id: int, 
-    message_id: int, 
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
     delay_seconds: float,
     receiver_user_id: Optional[int] = None
 ):
@@ -102,9 +115,9 @@ async def _delayed_delete_worker(
         logger.error(f"Error in delayed delete worker for {chat_id}:{message_id}: {e}")
 
 def schedule_delete(
-    bot: Bot, 
-    chat_id: int, 
-    message_id: int, 
+    bot: Bot,
+    chat_id: int,
+    message_id: int,
     delay_seconds: float = 10.0,
     receiver_user_id: Optional[int] = None
 ) -> asyncio.Task:
@@ -159,7 +172,7 @@ class ActiveMenuTracker:
     """
     def __init__(self):
         # Ключ: (chat_id, user_id) -> (message_id, asyncio.Task таймера автозакрытия)
-        self._active_menus: dict[tuple[int, int], tuple[int, Optional[asyncio.Task]]] = {}
+        self._active_menus: dict[tuple[int, int], tuple[int, Optional[asyncio.Task], Optional[int]]] = {}
 
     async def register_menu(
         self,
@@ -167,34 +180,35 @@ class ActiveMenuTracker:
         chat_id: int,
         user_id: int,
         message_id: int,
-        auto_close_delay: float = TIMEOUT_MENU
+        auto_close_delay: float = TIMEOUT_MENU,
+        ephemeral_message_id: Optional[int] = None,
     ):
         """Регистрирует новое меню пользователя, удаляя предыдущее меню в этом чате."""
         key = (chat_id, user_id)
         if key in self._active_menus:
-            old_msg_id, old_task = self._active_menus[key]
+            old_msg_id, old_task, old_eph = self._active_menus[key]
             if old_task and not old_task.done():
                 old_task.cancel()
             # Удаляем старое меню мгновенно
-            _track_task(asyncio.create_task(_safe_delete_message(bot, chat_id, old_msg_id, receiver_user_id=user_id)))
+            _track_task(asyncio.create_task(_safe_delete_message(bot, chat_id, old_msg_id, receiver_user_id=user_id, ephemeral_message_id=old_eph)))
 
         # Запускаем таймер автозакрытия нового меню
         async def _auto_close():
             try:
                 await asyncio.sleep(auto_close_delay)
-                await _safe_delete_message(bot, chat_id, message_id, receiver_user_id=user_id)
-                if self._active_menus.get(key, (None, None))[0] == message_id:
+                await _safe_delete_message(bot, chat_id, message_id, receiver_user_id=user_id, ephemeral_message_id=ephemeral_message_id)
+                if self._active_menus.get(key, (None, None))[1] is asyncio.current_task():
                     self._active_menus.pop(key, None)
             except asyncio.CancelledError:
                 pass
 
         task = _track_task(asyncio.create_task(_auto_close()))
-        self._active_menus[key] = (message_id, task)
+        self._active_menus[key] = (message_id, task, ephemeral_message_id)
 
     def cancel_menu_timer(self, chat_id: int, message_id: int):
         """Отменяет таймер автозакрытия меню и удаляет его из списка активных без удаления сообщения."""
-        for k, (mid, t) in list(self._active_menus.items()):
-            if k[0] == chat_id and mid == message_id:
+        for k, (mid, t, eph) in list(self._active_menus.items()):
+            if k[0] == chat_id and mid == message_id and eph is None:
                 if t and not t.done():
                     t.cancel()
                 self._active_menus.pop(k, None)
@@ -210,12 +224,14 @@ class ActiveMenuTracker:
         """Закрывает и удаляет меню по запросу владельца."""
         key = (chat_id, user_id)
         if key in self._active_menus:
-            stored_msg_id, task = self._active_menus[key]
-            if task and not task.done():
-                task.cancel()
-            self._active_menus.pop(key, None)
+            stored_msg_id, task, stored_eph = self._active_menus[key]
+            if (stored_msg_id, stored_eph) == (message_id, ephemeral_message_id):
+                if task and not task.done():
+                    task.cancel()
+                self._active_menus.pop(key, None)
 
-        self.cancel_menu_timer(chat_id, message_id)
+        if ephemeral_message_id is None:
+            self.cancel_menu_timer(chat_id, message_id)
         return await _safe_delete_message(
             bot, chat_id, message_id, receiver_user_id=user_id, ephemeral_message_id=ephemeral_message_id
         )
